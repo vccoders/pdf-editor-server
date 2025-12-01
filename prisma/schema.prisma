@@ -1,0 +1,111 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model EditorSession {
+  id        String   @id @default(uuid())
+  fileId    String   @map("file_id")
+  userId    String?  @map("user_id")
+  status    String   @default("editing")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  annotations EditorAnnotation[]
+  exports     EditorExport[]
+
+  @@map("editor_sessions")
+}
+
+model EditorAnnotation {
+  id          Int      @id @default(autoincrement())
+  sessionId   String   @map("session_id")
+  page        Int
+  annotations Json
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  session EditorSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@map("editor_annotations")
+}
+
+
+model EditorExport {
+  id        String   @id @default(uuid())
+  sessionId String?  @map("session_id")
+  fileKey   String   @map("file_key")
+  jobId     String?  @map("job_id")
+  status    String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  session EditorSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+
+  @@map("editor_exports")
+}
+
+// --- Compressor Models (Included to prevent deletion) ---
+
+enum JobStatus {
+  PENDING_UPLOAD
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum CompressionLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum JobType {
+  COMPRESS_PDF
+}
+
+model Job {
+  id               String           @id @default(uuid())
+  originalFilename String
+  fileSizeBytes    BigInt
+  status           JobStatus        @default(PENDING_UPLOAD)
+  s3KeyInput       String?
+  s3KeyOutput      String?
+  compressedSizeBytes BigInt?
+  completedAt      DateTime?
+  compressionLevel CompressionLevel @default(MEDIUM)
+  compressionPercentage Int?
+  type             JobType          @default(COMPRESS_PDF)
+  errorMessage     String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  expiresAt        DateTime?
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("jobs")
+}
+
+model ApiKey {
+  id               String    @id @default(uuid())
+  key              String    @unique
+  name             String?
+  description      String?
+  isActive         Boolean   @default(true)
+  rateLimit        Int       @default(100)
+  rateLimitWindow  Int       @default(60)
+  totalRequests    Int       @default(0)
+  lastUsedAt       DateTime?
+  expiresAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  userId           String?
+  
+  @@index([key])
+  @@index([isActive])
+  @@index([expiresAt])
+  @@map("api_keys")
+}
