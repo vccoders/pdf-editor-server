@@ -23,5 +23,7 @@ lerna-debug.log*
 
 
 
-# User explicitly requested to push .env to git
-# .env
+# Temporary files
+tmp/
+temp/
+*.tmp

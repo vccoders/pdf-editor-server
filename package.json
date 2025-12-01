@@ -14,7 +14,8 @@
     "start:prod": "node dist/main",
     "worker": "ts-node src/worker/start-worker.ts",
     "worker:prod": "node dist/worker/start-worker.js",
-    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix"
+    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
+    "postinstall": "prisma generate"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.940.0",
