@@ -1,11 +1,11 @@
-import { IsNumber, IsArray, IsNotEmpty } from 'class-validator';
+import { IsNumber, IsArray, IsNotEmpty } from "class-validator";
 
 export class SaveAnnotationsDto {
-    @IsNumber()
-    @IsNotEmpty()
-    page: number;
+  @IsNumber()
+  @IsNotEmpty()
+  page: number;
 
-    @IsArray()
-    @IsNotEmpty()
-    annotations: any[];
+  @IsArray()
+  @IsNotEmpty()
+  annotations: any[];
 }
