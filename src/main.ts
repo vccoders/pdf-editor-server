@@ -7,7 +7,17 @@ import helmet from "helmet";
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
-  app.enableCors();
+  
+  // CORS configuration for production and development
+  app.enableCors({
+    origin: [
+      'https://pdf.tools.visionarycoders.com',
+      'http://localhost:3000',
+      'http://localhost:3001',
+    ],
+    credentials: true,
+  });
+  
   app.use(compression());
   app.use(helmet());
   app.useGlobalPipes(new ValidationPipe());
