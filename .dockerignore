@@ -1,0 +1,15 @@
+node_modules
+.venv
+.git
+.env
+.env.*
+!.env.example
+dist
+coverage
+tmp
+temp
+*.tmp
+*.log
+__pycache__
+docs
+src/**/*.spec.ts

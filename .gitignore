@@ -27,3 +27,10 @@ lerna-debug.log*
 tmp/
 temp/
 *.tmp
+.venv/
+__pycache__/
+
+# Secrets
+.env
+.env.*
+!.env.example

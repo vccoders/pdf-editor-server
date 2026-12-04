@@ -1,6 +1,9 @@
 import { Controller, Get, Header } from "@nestjs/common";
+import { PublicRoute, SkipRateLimit } from "../common/rate-limit.decorator";
 import { SeoService } from "./seo.service";
 
+@PublicRoute()
+@SkipRateLimit()
 @Controller()
 export class SeoController {
   constructor(private readonly seoService: SeoService) {}

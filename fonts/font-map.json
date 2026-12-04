@@ -1,0 +1,25 @@
+{
+  "aliases": {
+    "calibri": ["Carlito", "Arial", "Liberation Sans"],
+    "cambria": ["Caladea", "Times New Roman", "Liberation Serif"],
+    "arial": ["Arial", "Liberation Sans", "Arimo", "Helvetica"],
+    "helvetica": ["Helvetica", "Arial", "Liberation Sans", "Arimo"],
+    "helv": ["Arial", "Liberation Sans", "Helvetica"],
+    "nimbussans": ["Arial", "Liberation Sans", "Helvetica"],
+    "times": ["Times New Roman", "Liberation Serif", "Tinos"],
+    "timesnewroman": ["Times New Roman", "Liberation Serif", "Tinos"],
+    "nimbusroman": ["Times New Roman", "Liberation Serif", "Tinos"],
+    "courier": ["Courier New", "Liberation Mono", "Cousine"],
+    "couriernew": ["Courier New", "Liberation Mono", "Cousine"],
+    "nimbusmono": ["Courier New", "Liberation Mono", "Cousine"],
+    "consolas": ["Liberation Mono", "Courier New", "Andale Mono"],
+    "verdana": ["Verdana", "Liberation Sans", "Arial"],
+    "tahoma": ["Tahoma", "Liberation Sans", "Arial"],
+    "georgia": ["Georgia", "Liberation Serif", "Times New Roman"],
+    "roboto": ["Roboto", "Liberation Sans", "Arial"],
+    "inter": ["Inter", "Liberation Sans", "Arial"],
+    "opensans": ["Open Sans", "Liberation Sans", "Arial"],
+    "lato": ["Lato", "Carlito", "Liberation Sans", "Arial"]
+  },
+  "fallback": ["Arial Unicode", "Noto Sans", "Liberation Sans", "Arial"]
+}

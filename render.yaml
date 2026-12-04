@@ -1,29 +1,45 @@
 services:
-  # Main API Server
+  # Single Free Web Service (NestJS API + Concurrency-1 PyMuPDF Subprocess)
   - type: web
     name: pdf-editor-api
-    env: node
+    env: docker
+    dockerfilePath: ./Dockerfile
     region: oregon
     plan: free
-    buildCommand: npm install && npx prisma generate && npm run build
-    startCommand: node --max-old-space-size=512 dist/main
+    healthCheckPath: /editor/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 8001
+      - key: IN_PROCESS_EXPORT
+        value: "true"
+      - key: MAX_PDF_BYTES
+        value: "20971520"
+      - key: MAX_PDF_PAGES
+        value: "50"
+      - key: STORAGE_RETENTION_HOURS
+        value: "24"
+      - key: CLEANUP_SECRET
+        generateValue: true
+      - key: REQUIRE_API_KEY
+        value: "false"
+      - key: RATE_LIMIT_DEFAULT
+        value: "120"
+      - key: RATE_LIMIT_WINDOW_SEC
+        value: "60"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
       - key: DATABASE_URL
         sync: false
       - key: DIRECT_URL
-        sync: false
-      - key: REDIS_URL
         sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY
         sync: false
       - key: SUPABASE_BUCKET
-        value: pdf-compressor-bucket
+        value: pdf-editor-server
       - key: STORAGE_ACCESS_KEY
         sync: false
       - key: STORAGE_SECRET_KEY
@@ -31,40 +47,6 @@ services:
       - key: STORAGE_ENDPOINT
         sync: false
       - key: STORAGE_REGION
-        value: ap-south-1
-      - key: TEMP_DIR
-        value: /tmp
-
-  # Background Worker
-  - type: worker
-    name: pdf-editor-worker
-    env: node
-    region: oregon
-    plan: free
-    buildCommand: npm install && npx prisma generate && npm run build
-    startCommand: node --max-old-space-size=512 dist/worker/start-worker.js
-    envVars:
-      - key: NODE_ENV
-        value: production
-      - key: DATABASE_URL
-        sync: false
-      - key: DIRECT_URL
-        sync: false
-      - key: REDIS_URL
-        sync: false
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_KEY
-        sync: false
-      - key: SUPABASE_BUCKET
-        value: pdf-compressor-bucket
-      - key: STORAGE_ACCESS_KEY
-        sync: false
-      - key: STORAGE_SECRET_KEY
-        sync: false
-      - key: STORAGE_ENDPOINT
-        sync: false
-      - key: STORAGE_REGION
-        value: ap-south-1
+        value: ap-northeast-1
       - key: TEMP_DIR
         value: /tmp

@@ -1,4 +1,11 @@
-import { IsString, IsOptional, IsIn } from "class-validator";
+import {
+  IsString,
+  IsOptional,
+  IsIn,
+  IsArray,
+  IsBoolean,
+  ArrayMaxSize,
+} from "class-validator";
 
 export class ExportPdfDto {
   @IsString()
@@ -8,4 +15,13 @@ export class ExportPdfDto {
 
   @IsOptional()
   formValues?: any;
+
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsOptional()
+  edits?: any[];
+
+  @IsBoolean()
+  @IsOptional()
+  sync?: boolean;
 }

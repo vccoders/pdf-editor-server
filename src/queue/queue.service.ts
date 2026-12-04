@@ -1,22 +1,42 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import Queue = require("bull");
 
 @Injectable()
-export class QueueService {
-  private queue: Queue.Queue;
+export class QueueService implements OnModuleDestroy {
+  private queue: Queue.Queue | null = null;
 
-  constructor() {
-    this.queue = new Queue(
-      "pdf-editor",
-      process.env.REDIS_URL || "redis://localhost:6379",
-    );
+  private getOrCreateQueue(): Queue.Queue | null {
+    const redisUrl = process.env.REDIS_URL?.trim();
+    const inProcess = process.env.IN_PROCESS_EXPORT !== "false";
+    if (!redisUrl || inProcess) {
+      return null;
+    }
+    if (!this.queue) {
+      this.queue = new Queue("pdf-editor", redisUrl);
+    }
+    return this.queue;
   }
 
   async addJob(name: string, data: any) {
-    return this.queue.add(name, data);
+    const queue = this.getOrCreateQueue();
+    if (!queue) {
+      throw new Error(
+        "Redis queue is disabled (requires REDIS_URL and IN_PROCESS_EXPORT=false)",
+      );
+    }
+    return queue.add(name, data);
   }
 
   async getJob(jobId: string) {
-    return this.queue.getJob(jobId);
+    const queue = this.getOrCreateQueue();
+    if (!queue) return null;
+    return queue.getJob(jobId);
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.queue) {
+      await this.queue.close();
+      this.queue = null;
+    }
   }
 }
