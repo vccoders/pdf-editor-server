@@ -47,6 +47,24 @@ def normalize_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+def clean_font_family(font_name: str) -> str:
+    base_name, _ = strip_subset_prefix(font_name)
+    cleaned = re.sub(
+        r"[-_, ]*(BoldItalic|BoldOblique|Bold|Italic|Oblique|Regular|Medium|Light|Semibold|Demibold|Heavy|Black|MT|PSMT|PS|Std|Pro)+$",
+        "",
+        base_name,
+        flags=re.IGNORECASE,
+    ).strip(" -_,")
+    return cleaned or base_name
+
+
+def is_standard_pdf_font(font_name: str) -> bool:
+    base_name, _ = strip_subset_prefix(font_name)
+    norm = normalize_key(base_name)
+    standard_prefixes = ("helvetica", "times", "courier", "symbol", "zapfdingbats")
+    return any(norm.startswith(p) for p in standard_prefixes)
+
+
 def parse_style_flags(font_name: str, flags: int = 0) -> Tuple[bool, bool, bool, bool]:
     """Return (bold, italic, serif, mono) from font name and PyMuPDF flags."""
     lower = font_name.lower()
@@ -149,19 +167,65 @@ def resolve_font(
     original_font_name: str,
     text: str,
     flags: int = 0,
+    custom_font_path: Optional[Path] = None,
+    mapped_font_name: Optional[str] = None,
+    bold_override: Optional[bool] = None,
+    italic_override: Optional[bool] = None,
 ) -> Tuple[pymupdf.Font, str]:
     """
     Resolve best pymupdf.Font for replacement text.
-    1. Try embedded PDF font if it covers all glyphs in `text`.
-    2. Strip subset prefix and match metric-compatible / system TTF/OTF font.
-    3. Fall back to universal Unicode font or PyMuPDF built-in Base-14.
+    1. Use explicitly uploaded custom TTF/OTF font if provided and covers glyphs.
+    2. Use explicitly mapped system font name if provided.
+    3. Try embedded PDF font if it matches requested style and covers all glyphs.
+    4. Strip subset prefix and match metric-compatible / system TTF/OTF font.
+    5. Fall back to PyMuPDF built-in Base-14.
     """
-    base_name, is_subset = strip_subset_prefix(original_font_name)
-    bold, italic, serif, mono = parse_style_flags(base_name, flags)
+    base_name, _is_subset = strip_subset_prefix(original_font_name)
+    orig_bold, orig_italic, serif, mono = parse_style_flags(base_name, flags)
+    bold = orig_bold if bold_override is None else bold_override
+    italic = orig_italic if italic_override is None else italic_override
+    style_changed = (bold != orig_bold) or (italic != orig_italic)
 
-    # 1. Try embedded font directly
+    # 1. Uploaded custom font file (.ttf / .otf)
+    if custom_font_path is not None and custom_font_path.is_file():
+        try:
+            custom_font = pymupdf.Font(fontfile=str(custom_font_path))
+            if font_covers_text(custom_font, text):
+                return custom_font, f"uploaded:{custom_font_path.name}"
+        except Exception:
+            pass
+
+    font_map = load_font_map()
+    aliases = font_map.get("aliases", {})
+
+    def try_candidates(cand_names: list[str], tag_prefix: str) -> Optional[Tuple[pymupdf.Font, str]]:
+        for cand in cand_names:
+            path = find_font_file([cand], bold, italic)
+            if path:
+                try:
+                    loaded = pymupdf.Font(fontfile=str(path))
+                    if font_covers_text(loaded, text):
+                        return loaded, f"{tag_prefix}:{path.name}"
+                except Exception:
+                    continue
+        return None
+
+    # 2. Explicit fontMapping name -> match system/alias font first
+    if mapped_font_name:
+        mapped_clean = clean_font_family(mapped_font_name)
+        mapped_key = normalize_key(mapped_clean)
+        mapped_cands = [mapped_font_name, mapped_clean]
+        if mapped_key in aliases:
+            mapped_cands.extend(aliases[mapped_key])
+        hit = try_candidates(mapped_cands, "mapped")
+        if hit:
+            return hit
+        # Update serif/mono hint from mapped font if system TTF isn't present
+        _mb, _mi, serif, mono = parse_style_flags(mapped_font_name, 0)
+
+    # 3. Try embedded font directly when style wasn't overridden away from it
     xref = page_font_xrefs.get(original_font_name) or page_font_xrefs.get(base_name)
-    if xref:
+    if xref and not style_changed and not mapped_font_name:
         try:
             _bname, ext, _ftype, buf = doc.extract_font(xref)
             if buf and ext in ("ttf", "otf", "cff"):
@@ -171,11 +235,7 @@ def resolve_font(
         except Exception:
             pass
 
-    # 2. Match metric-compatible / system font file
-    font_map = load_font_map()
-    aliases = font_map.get("aliases", {})
-
-    # Strip style words to get clean family lookup key
+    # 4. Match metric-compatible / system font file
     clean_fam = re.sub(
         r"[-_, ]*(Bold|Italic|Oblique|Regular|Medium|Light|MT|PSMT|PS|Std|Pro)+",
         "",
@@ -204,17 +264,11 @@ def resolve_font(
 
     candidates.extend(font_map.get("fallback", []))
 
-    for cand in candidates:
-        path = find_font_file([cand], bold, italic)
-        if path:
-            try:
-                loaded = pymupdf.Font(fontfile=str(path))
-                if font_covers_text(loaded, text):
-                    return loaded, f"matched:{path.name}"
-            except Exception:
-                continue
+    hit = try_candidates(candidates, "matched")
+    if hit:
+        return hit
 
-    # 3. Built-in PyMuPDF Base-14 fallback (TextWriter handles missing glyphs via built-in fallback)
+    # 5. Built-in PyMuPDF Base-14 fallback
     if mono:
         builtin = "cobi" if (bold and italic) else ("cobo" if bold else ("coit" if italic else "cour"))
     elif serif:

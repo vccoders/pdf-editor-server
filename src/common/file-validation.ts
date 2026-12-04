@@ -2,10 +2,16 @@ import { BadRequestException } from "@nestjs/common";
 
 export const MAX_PDF_BYTES_DEFAULT = 20 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_FONT_BYTES = 10 * 1024 * 1024;
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SIGNATURE_KEY_RE =
   /^signatures\/([a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9-]{1,64}\.(png|jpg)$/;
+const ASSET_IMAGE_KEY_RE =
+  /^assets\/([a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9_-]{1,64}\.(png|jpg)$/;
+const FONT_ASSET_KEY_RE =
+  /^fonts\/([a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9_-]{1,64}\.(ttf|otf)$/;
+const SAFE_ASSET_FILENAME_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
 const DATA_URL_RE = /^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/;
 
 export function sanitizeIdentifier(
@@ -104,4 +110,67 @@ export function validateSignatureS3Key(
     throw new BadRequestException("Signature key does not belong to session");
   }
   return match[2] as "png" | "jpg";
+}
+
+export function detectFontFormat(
+  buf: Buffer | Uint8Array | undefined,
+  maxBytes = MAX_FONT_BYTES,
+): "ttf" | "otf" {
+  if (!buf || buf.length < 12) {
+    throw new BadRequestException("Invalid or empty font file");
+  }
+  if (buf.length > maxBytes) {
+    throw new BadRequestException(
+      `Font exceeds max size of ${Math.round(maxBytes / 1024 / 1024)} MB`,
+    );
+  }
+  const isTtfVersion =
+    buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00;
+  const tag = Buffer.from(buf.subarray(0, 4)).toString("ascii");
+  if (isTtfVersion || tag === "true") {
+    return "ttf";
+  }
+  if (tag === "OTTO") {
+    return "otf";
+  }
+  throw new BadRequestException(
+    "Only valid TTF or OTF font files are supported",
+  );
+}
+
+export function validateFileScopedS3Key(
+  key: string,
+  expectedFileId: string,
+  prefix: "assets" | "fonts",
+): string {
+  const re = prefix === "assets" ? ASSET_IMAGE_KEY_RE : FONT_ASSET_KEY_RE;
+  const match = re.exec(key);
+  if (!match) {
+    throw new BadRequestException(`Invalid ${prefix} storage key`);
+  }
+  if (match[1] !== expectedFileId) {
+    throw new BadRequestException(
+      `Storage key does not belong to file: ${expectedFileId}`,
+    );
+  }
+  return match[2];
+}
+
+export function normalizeAssetRelativePath(raw: string): string {
+  const cleaned = String(raw || "")
+    .replace(/^\/+/, "")
+    .trim();
+  if (
+    !cleaned ||
+    cleaned.includes("\\") ||
+    cleaned.includes("\0") ||
+    cleaned.includes("..")
+  ) {
+    throw new BadRequestException("Invalid asset path");
+  }
+  return cleaned;
+}
+
+export function isSafeAssetFilename(filename: string): boolean {
+  return SAFE_ASSET_FILENAME_RE.test(filename) && !filename.includes("..");
 }

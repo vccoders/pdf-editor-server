@@ -217,4 +217,126 @@ doc.save(sys.argv[1], garbage=4, deflate=True)
       }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it("extracts frontend structure with relative image src, decodes inline base64 images, and applies spacing/password", async () => {
+    const health = await engine.checkHealth();
+    expect(health.ok).toBe(true);
+    expect(health.engine).toBe("pymupdf");
+    expect(health.version).toBeTruthy();
+
+    const inputBuf = fs.readFileSync(tmpPdf);
+    const structure = await engine.extractStructure(inputBuf);
+    expect(structure.metadata.number_of_pages).toBe(1);
+    expect(Array.isArray(structure.fonts)).toBe(true);
+    expect(structure.fonts.length).toBeGreaterThan(0);
+
+    const pg = structure.pages[0];
+    expect(pg.pageNumber).toBe(1);
+    expect(pg.textElements.length).toBeGreaterThan(0);
+    expect(pg.imageElements).toHaveLength(1);
+    const imgEl = pg.imageElements[0];
+    expect(imgEl.src).toMatch(/^(xref_\d+|page1_img0)\.(png|jpg)$/);
+    expect(imgEl.src).not.toContain("/editor/asset/");
+
+    const extractedImg = await engine.extractEmbeddedImage(inputBuf, imgEl.src);
+    expect(extractedImg.contentType).toBe("image/png");
+    expect(extractedImg.buffer.subarray(0, 4).toString("hex")).toBe("89504e47");
+
+    const inlineSig = `data:image/png;base64,${pngAssetBuf.toString("base64")}`;
+    const inlineRep = `data:image/png;base64,${replacePngBuf.toString("base64")}`;
+    const textEl = pg.textElements[0];
+
+    const { pdfBytes, audit } = await engine.applyEdits(inputBuf, {
+      edits: [
+        {
+          page: 0,
+          mode: "line",
+          originalBbox: [
+            textEl.left,
+            textEl.top,
+            textEl.left + textEl.width,
+            textEl.top + textEl.height,
+          ],
+          targetBbox: [
+            textEl.left,
+            textEl.top,
+            textEl.left + textEl.width + 40,
+            textEl.top + textEl.height,
+          ],
+          newText: "Signed OK",
+          fontId: textEl.fontId,
+          fontWeight: textEl.fontWeight,
+          fontStyle: textEl.fontStyle,
+          fontSize: textEl.fontSize,
+          color: textEl.color,
+          letterSpacing: 1.2,
+          rotation: 0,
+          coordSystem: "top-left",
+        },
+        {
+          page: 0,
+          mode: "image-replace",
+          type: "image",
+          originalBbox: [
+            imgEl.left,
+            imgEl.top,
+            imgEl.left + imgEl.width,
+            imgEl.top + imgEl.height,
+          ],
+          targetBbox: [
+            imgEl.left,
+            imgEl.top,
+            imgEl.left + imgEl.width,
+            imgEl.top + imgEl.height,
+          ],
+          imageSrc: inlineRep,
+          coordSystem: "top-left",
+        },
+      ],
+      overlays: [
+        {
+          page: 0,
+          annotations: [
+            {
+              type: "signature",
+              x: 200,
+              y: 20,
+              w: 80,
+              h: 35,
+              imageData: inlineSig,
+              coordSystem: "bottom-left",
+            },
+          ],
+        },
+      ],
+      password: "open-sesame",
+    });
+
+    expect(audit[0].action).toBe("replaced");
+    expect(audit[1].action).toBe("image-replaced");
+
+    const checkOut = execFileSync(
+      pyBin,
+      [
+        "-c",
+        `
+import pymupdf, sys
+doc = pymupdf.open(stream=sys.stdin.buffer.read(), filetype="pdf")
+assert doc.needs_pass
+assert doc.authenticate("open-sesame")
+p = doc[0]
+txt = p.get_text().replace("\\u00a0", " ")
+print(f"{'Signed OK' in txt}|{'Invoice' in txt}|{len(p.get_image_info())}")
+`,
+      ],
+      { input: pdfBytes },
+    )
+      .toString()
+      .trim()
+      .split("|");
+
+    expect(checkOut[0]).toBe("True");
+    expect(checkOut[1]).toBe("False");
+    expect(Number(checkOut[2])).toBe(2);
+  });
 });

@@ -100,6 +100,8 @@ describe("StorageCleanupService", () => {
       "originals/",
       "originals/",
       "signatures/",
+      "assets/",
+      "fonts/",
       "exports/",
     ]);
     expect(deletedBatches).toEqual([

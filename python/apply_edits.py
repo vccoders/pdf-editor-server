@@ -1,3 +1,5 @@
+import base64
+import binascii
 import html
 import json
 import math
@@ -7,12 +9,22 @@ from pathlib import Path
 from typing import Any
 import pymupdf
 
-from font_resolver import build_page_font_xref_map, resolve_font
+from font_resolver import (
+    build_page_font_xref_map,
+    normalize_key,
+    resolve_font,
+    strip_subset_prefix,
+)
 
 MAX_EDITS = 500
 MAX_OVERLAYS = 1000
 MAX_TEXT_LEN = 50000
+MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 ASSET_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
+INLINE_DATA_URL_RE = re.compile(
+    r"^data:image/(png|jpeg|jpg);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
 
 
 def finite_float(val: Any, name: str, lo: float | None = None, hi: float | None = None) -> float:
@@ -103,6 +115,124 @@ def resolve_asset_path(assets_dir: Path | None, filename: Any) -> Path:
     return target
 
 
+def decode_inline_image(data_url: str) -> bytes:
+    match = INLINE_DATA_URL_RE.fullmatch(data_url.strip())
+    if not match:
+        raise ValueError("Unsupported inline image data URL format")
+    b64_str = re.sub(r"\s+", "", match.group(2))
+    if (len(b64_str) * 3) // 4 > MAX_INLINE_IMAGE_BYTES + 1024:
+        raise ValueError("Inline image exceeds max size limit")
+    try:
+        raw = base64.b64decode(b64_str, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 image payload") from exc
+    if len(raw) < 8 or len(raw) > MAX_INLINE_IMAGE_BYTES:
+        raise ValueError("Inline image size out of bounds")
+    is_png = raw.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpg = raw.startswith(b"\xff\xd8\xff")
+    if not (is_png or is_jpg):
+        raise ValueError("Only valid PNG or JPEG inline images are supported")
+    return raw
+
+
+def load_image_source(
+    item: dict[str, Any], assets_dir: Path | None
+) -> tuple[str | None, bytes | None]:
+    if item.get("imageFile"):
+        return str(resolve_asset_path(assets_dir, item["imageFile"])), None
+
+    for key in ("imageData", "imageSrc"):
+        val = item.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        trimmed = val.strip()
+        if trimmed.startswith("data:image/"):
+            return None, decode_inline_image(trimmed)
+        if ASSET_NAME_RE.fullmatch(trimmed):
+            return str(resolve_asset_path(assets_dir, trimmed)), None
+
+    raise ValueError("Missing or invalid image source")
+
+
+def insert_resolved_image(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    img_path: str | None,
+    img_bytes: bytes | None,
+    keep_proportion: bool,
+    rotate: int,
+) -> None:
+    if img_path is not None:
+        page.insert_image(
+            rect,
+            filename=img_path,
+            keep_proportion=keep_proportion,
+            rotate=rotate,
+        )
+    elif img_bytes is not None:
+        page.insert_image(
+            rect,
+            stream=img_bytes,
+            keep_proportion=keep_proportion,
+            rotate=rotate,
+        )
+
+
+def _parse_style_overrides(item: dict[str, Any]) -> tuple[bool | None, bool | None]:
+    fw = item.get("fontWeight")
+    fs = item.get("fontStyle")
+    bold_override = None
+    italic_override = None
+    if isinstance(fw, str) and fw.strip():
+        w = fw.strip().lower()
+        bold_override = w in ("bold", "700", "800", "900", "600", "heavy")
+    if isinstance(fs, str) and fs.strip():
+        st = fs.strip().lower()
+        italic_override = st in ("italic", "oblique")
+    return bold_override, italic_override
+
+
+def _build_doc_font_id_map(doc: pymupdf.Document) -> dict[str, str]:
+    id_map: dict[str, str] = {}
+    for page in doc:
+        for entry in page.get_fonts(full=True):
+            xref = int(entry[0])
+            basefont = entry[3] or ""
+            stripped, _ = strip_subset_prefix(basefont)
+            if xref:
+                id_map.setdefault(f"xref_{xref}", basefont or stripped)
+            norm = normalize_key(stripped)
+            if norm:
+                id_map.setdefault(f"font_{norm}", basefont or stripped)
+    return id_map
+
+
+def _resolve_custom_font_and_mapping(
+    item: dict[str, Any],
+    font_mappings: dict[str, Any],
+    custom_font_files: dict[str, Any],
+    assets_dir: Path | None,
+) -> tuple[Path | None, str | None]:
+    font_id = item.get("fontId")
+    if not isinstance(font_id, str) or not font_id:
+        return None, None
+
+    custom_fname = custom_font_files.get(font_id)
+    if isinstance(custom_fname, str) and custom_fname:
+        return resolve_asset_path(assets_dir, custom_fname), None
+
+    mapped = font_mappings.get(font_id)
+    if isinstance(mapped, str) and mapped.strip():
+        trimmed = mapped.strip()
+        if ASSET_NAME_RE.fullmatch(trimmed) and assets_dir is not None:
+            candidate = (assets_dir.resolve() / trimmed).resolve()
+            if candidate.parent == assets_dir.resolve() and candidate.is_file():
+                return candidate, None
+        return None, trimmed
+
+    return None, None
+
+
 ALIGN_MAP = {
     "left": pymupdf.TEXT_ALIGN_LEFT,
     "center": pymupdf.TEXT_ALIGN_CENTER,
@@ -121,9 +251,10 @@ def write_text_span(
 ) -> None:
     mode = ed.get("mode", "span")
     coord_sys = ed.get("coordSystem", "top-left")
+    target_box = ed.get("targetBbox") or ed.get("originalBbox")
 
-    if mode == "paragraph" and ed.get("originalBbox"):
-        rect = validate_bbox(ed["originalBbox"], page.rect.height, coord_sys)
+    if mode == "paragraph" and target_box:
+        rect = validate_bbox(target_box, page.rect.height, coord_sys)
         rect.y1 = max(rect.y1 + fsize * 3, min(page.rect.height - 10, rect.y1 + rect.height))
         align_name = str(ed.get("align", "left")).lower()
         align_val = ALIGN_MAP.get(align_name, pymupdf.TEXT_ALIGN_LEFT)
@@ -145,25 +276,47 @@ def write_text_span(
         return
 
     origin = ed.get("originalOrigin")
-    if origin and len(origin) >= 2:
+    ascender = getattr(font_obj, "ascender", 0.9) or 0.9
+    if origin and len(origin) >= 2 and not ed.get("targetBbox"):
         ox = finite_float(origin[0], "origin.x")
         oy = finite_float(origin[1], "origin.y")
         if coord_sys == "bottom-left":
             oy = page.rect.height - oy
-    elif ed.get("originalBbox"):
-        bx = validate_bbox(ed["originalBbox"], page.rect.height, coord_sys)
+    elif target_box:
+        bx = validate_bbox(target_box, page.rect.height, coord_sys)
         ox = bx.x0
-        oy = bx.y1 - fsize * 0.2
+        oy = bx.y0 + ascender * fsize
     else:
-        raise ValueError("Text edit requires originalOrigin or originalBbox")
+        raise ValueError("Text edit requires originalOrigin, targetBbox, or originalBbox")
 
+    if ed.get("rotation") is not None:
+        rot_deg = finite_float(ed["rotation"], "rotation", -360.0, 360.0)
+        rad = math.radians(rot_deg)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+    else:
+        line_dir = ed.get("dir", [1.0, 0.0])
+        cos_a = finite_float(line_dir[0], "dir.x", -1.0, 1.0)
+        sin_a = finite_float(line_dir[1], "dir.y", -1.0, 1.0)
+
+    letter_spacing = finite_float(ed.get("letterSpacing", 0.0), "letterSpacing", -20.0, 100.0)
     pt = pymupdf.Point(ox, oy)
-    line_dir = ed.get("dir", [1.0, 0.0])
-    cos_a = finite_float(line_dir[0], "dir.x", -1.0, 1.0)
-    sin_a = finite_float(line_dir[1], "dir.y", -1.0, 1.0)
-
     tw = pymupdf.TextWriter(page.rect)
-    tw.append(pt, new_text, font=font_obj, fontsize=fsize)
+    lines = new_text.split("\n")
+    line_step = fsize * 1.2
+
+    for idx, line_txt in enumerate(lines):
+        line_y = oy + idx * line_step
+        if abs(letter_spacing) > 0.01:
+            cur_x = ox
+            for ch in line_txt:
+                tw.append(pymupdf.Point(cur_x, line_y), ch, font=font_obj, fontsize=fsize)
+                try:
+                    adv = font_obj.text_length(ch, fontsize=fsize)
+                except Exception:
+                    adv = fsize * 0.5
+                cur_x += adv + letter_spacing
+        else:
+            tw.append(pymupdf.Point(ox, line_y), line_txt, font=font_obj, fontsize=fsize)
 
     if abs(sin_a) > 1e-3 or cos_a < 0.999:
         morph = (pt, pymupdf.Matrix(cos_a, sin_a, -sin_a, cos_a, 0, 0))
@@ -184,6 +337,8 @@ def apply_edits(
     edits = payload.get("edits", [])
     overlays = payload.get("overlays", [])
     form_values = payload.get("formValues")
+    font_mappings = payload.get("fontMappings") or {}
+    custom_font_files = payload.get("customFontFiles") or {}
     assets_dir = Path(assets_dir_str) if assets_dir_str else None
 
     if len(edits) > MAX_EDITS:
@@ -196,10 +351,12 @@ def apply_edits(
     audit: list[dict[str, Any]] = []
 
     try:
+        out_pw = payload.get("password")
         if doc.needs_pass:
-            pw = payload.get("password")
-            if not pw or not doc.authenticate(str(pw)):
+            if not out_pw or not doc.authenticate(str(out_pw)):
                 raise ValueError("PDF is password-protected")
+
+        doc_font_id_map = _build_doc_font_id_map(doc)
         edits_by_page: dict[int, list[dict[str, Any]]] = {}
         for ed in edits:
             pg = int(ed.get("page", 0))
@@ -215,7 +372,7 @@ def apply_edits(
             image_edits = []
             for ed in page_edits:
                 mode = ed.get("mode", "span")
-                if mode in ("image-delete", "image-replace"):
+                if mode in ("image-delete", "image-replace") or ed.get("type") == "image":
                     image_edits.append(ed)
                 else:
                     text_edits.append(ed)
@@ -228,10 +385,30 @@ def apply_edits(
                     if len(new_text) > MAX_TEXT_LEN:
                         raise ValueError("Text exceeds max allowed length")
                     fsize = finite_float(ed.get("fontSize", 12.0), "fontSize", 1.0, 500.0)
-                    font_name = str(ed.get("fontName", "Helvetica"))
+                    font_id = ed.get("fontId")
+                    font_name = str(
+                        ed.get("fontName")
+                        or ed.get("fontFamily")
+                        or (doc_font_id_map.get(font_id) if isinstance(font_id, str) else None)
+                        or "Helvetica"
+                    )
                     flags = int(ed.get("flags", 0))
+                    bold_ov, italic_ov = _parse_style_overrides(ed)
+                    custom_font_path, mapped_name = _resolve_custom_font_and_mapping(
+                        ed, font_mappings, custom_font_files, assets_dir
+                    )
                     font_obj, source = (
-                        resolve_font(doc, xref_map, font_name, new_text, flags)
+                        resolve_font(
+                            doc,
+                            xref_map,
+                            font_name,
+                            new_text,
+                            flags,
+                            custom_font_path=custom_font_path,
+                            mapped_font_name=mapped_name,
+                            bold_override=bold_ov,
+                            italic_override=italic_ov,
+                        )
                         if new_text
                         else (None, "deleted")
                     )
@@ -276,19 +453,22 @@ def apply_edits(
                 write_text_span(page, ed, font_obj, new_text, fsize, rgb)
                 audit.append({"page": page_idx, "action": "replaced", "fontSource": font_source})
 
-            # Pass 4: Insert replacement images
+            # Pass 4: Insert replacement images (supports assets_dir files and inline data:image base64)
             for ed in image_edits:
                 mode = ed.get("mode")
-                if mode == "image-delete":
+                has_img = bool(ed.get("imageFile") or ed.get("imageSrc") or ed.get("imageData"))
+                if mode == "image-delete" or not has_img:
                     audit.append({"page": page_idx, "action": "image-deleted"})
                     continue
-                img_path = resolve_asset_path(assets_dir, ed.get("imageFile"))
+                img_path, img_bytes = load_image_source(ed, assets_dir)
                 coord_sys = ed.get("coordSystem", "top-left")
                 target_box = ed.get("targetBbox") or ed.get("originalBbox")
                 rect = validate_bbox(target_box, page.rect.height, coord_sys)
-                page.insert_image(
+                insert_resolved_image(
+                    page,
                     rect,
-                    filename=str(img_path),
+                    img_path,
+                    img_bytes,
                     keep_proportion=bool(ed.get("keepProportion", True)),
                     rotate=int(ed.get("rotate", 0)),
                 )
@@ -320,22 +500,55 @@ def apply_edits(
                         raise ValueError("Overlay text exceeds max allowed length")
                     rgb = parse_color(ann.get("color", "#000000"))
                     fsize = finite_float(ann.get("fontSize", 12.0), "fontSize", 1.0, 500.0)
-                    x = finite_float(ann["x"], "x")
-                    y = finite_float(ann["y"], "y")
-                    if ann.get("coordSystem") == "bottom-left":
-                        y = page.rect.height - y
-                    font_name = str(ann.get("fontFamily") or ann.get("fontName") or "Helvetica")
-                    font_obj, _src = resolve_font(doc, xref_map, font_name, txt, int(ann.get("flags", 0)))
+                    bold_ov, italic_ov = _parse_style_overrides(ann)
+                    font_id = ann.get("fontId")
+                    font_name = str(
+                        ann.get("fontFamily")
+                        or ann.get("fontName")
+                        or (doc_font_id_map.get(font_id) if isinstance(font_id, str) else None)
+                        or "Helvetica"
+                    )
+                    custom_font_path, mapped_name = _resolve_custom_font_and_mapping(
+                        ann, font_mappings, custom_font_files, assets_dir
+                    )
+                    font_obj, _src = resolve_font(
+                        doc,
+                        xref_map,
+                        font_name,
+                        txt,
+                        int(ann.get("flags", 0)),
+                        custom_font_path=custom_font_path,
+                        mapped_font_name=mapped_name,
+                        bold_override=bold_ov,
+                        italic_override=italic_ov,
+                    )
                     tw = pymupdf.TextWriter(page.rect)
-                    tw.append(pymupdf.Point(x, y), txt, font=font_obj, fontsize=fsize)
+                    has_box_h = ann.get("h") is not None and finite_float(ann.get("h", 0), "h", 0.0) > 0.5
+                    if ann.get("coordSystem") == "bottom-left" and has_box_h:
+                        r = xywh_to_rect(ann, page.rect.height)
+                        if "\n" in txt or (r.width > fsize * 2 and font_obj.text_length(txt, fontsize=fsize) > r.width):
+                            tw.fill_textbox(r, txt, font=font_obj, fontsize=fsize)
+                        else:
+                            asc = getattr(font_obj, "ascender", 0.9) or 0.9
+                            tw.append(pymupdf.Point(r.x0, r.y0 + asc * fsize), txt, font=font_obj, fontsize=fsize)
+                    else:
+                        x = finite_float(ann["x"], "x")
+                        y = finite_float(ann["y"], "y")
+                        if ann.get("coordSystem") == "bottom-left":
+                            y = page.rect.height - y
+                        tw.append(pymupdf.Point(x, y), txt, font=font_obj, fontsize=fsize)
                     tw.write_text(page, color=rgb)
 
-                elif atype in ("image", "signature") and ann.get("imageFile"):
-                    img_path = resolve_asset_path(assets_dir, ann["imageFile"])
+                elif atype in ("image", "signature") and (
+                    ann.get("imageFile") or ann.get("imageData") or ann.get("imageSrc")
+                ):
+                    img_path, img_bytes = load_image_source(ann, assets_dir)
                     r = xywh_to_rect(ann, page.rect.height)
-                    page.insert_image(
+                    insert_resolved_image(
+                        page,
                         r,
-                        filename=str(img_path),
+                        img_path,
+                        img_bytes,
                         keep_proportion=bool(ann.get("keepProportion", True)),
                         rotate=int(ann.get("rotate", 0)),
                     )
@@ -376,7 +589,22 @@ def apply_edits(
         except Exception:
             pass
 
-        doc.save(output_pdf, garbage=4, deflate=True)
+        save_kwargs: dict[str, Any] = {"garbage": 4, "deflate": True}
+        if isinstance(out_pw, str) and len(out_pw) > 0:
+            save_kwargs.update(
+                {
+                    "encryption": pymupdf.PDF_ENCRYPT_AES_256,
+                    "user_pw": out_pw,
+                    "owner_pw": out_pw,
+                    "permissions": (
+                        pymupdf.PDF_PERM_PRINT
+                        | pymupdf.PDF_PERM_COPY
+                        | pymupdf.PDF_PERM_ANNOTATE
+                        | pymupdf.PDF_PERM_MODIFY
+                    ),
+                }
+            )
+        doc.save(output_pdf, **save_kwargs)
         return {"ok": True, "audit": audit, "pageCount": len(doc)}
     finally:
         doc.close()

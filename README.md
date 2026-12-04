@@ -29,15 +29,20 @@ npm run start:dev
 
 ## API Endpoints
 
-- `GET /editor/health` - Service health check
+- `GET /editor/health` - Verify service and PyMuPDF runtime health (`503` if `pymupdf` cannot import)
 - `POST /editor/upload` - Upload original PDF (`multipart/form-data` field `file`)
-- `GET /editor/:fileId/spans` - Extract text spans, paragraphs, and images
+- `GET /editor/structure/:fileId` - Extract document structure (`metadata`, `fonts`, 1-based `pages` with `textElements`, `paragraphElements`, and `imageElements` using relative `src` asset IDs)
+- `GET /editor/:fileId/spans` - Extract low-level spans, paragraphs, and image metadata
 - `GET /editor/original/:fileId` - Get signed URL for original PDF
+- `POST /editor/upload-font` - Upload custom `.ttf` / `.otf` font (`file`, `fileId`) -> `{ key }`
+- `POST /editor/upload-image` - Upload image asset (`file`, `fileId`) -> `{ key, url }`
+- `GET /editor/asset/:fileId/*` - Serve extracted PDF images or uploaded file-scoped assets
+- `POST /editor/export` - Direct surgical PDF export returning `application/pdf` binary (`{ fileId, annotations, modifications, formValues, fontMappings, password }`)
 - `POST /editor/sessions` - Create editing session
 - `POST /editor/:sessionId/annotations` - Save page edits/annotations
 - `GET /editor/:sessionId/annotations` - Fetch saved session annotations
 - `POST /editor/:sessionId/signature` - Upload signature/image asset (`file`)
-- `POST /editor/:sessionId/export` - Apply edits and return signed export URL
+- `POST /editor/:sessionId/export` - Session export returning signed URL & audit metadata
 - `GET /editor/jobs/:jobId/status` - Check export status/download URL
 - `POST /editor/cleanup` - Purge expired storage objects (`x-cleanup-secret` header)
 

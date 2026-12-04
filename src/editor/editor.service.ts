@@ -15,11 +15,20 @@ import { v4 as uuidv4 } from "uuid";
 import { PrismaService } from "../prisma/prisma.service";
 import { EngineService } from "../engine/engine.service";
 import {
+  detectFontFormat,
   detectImageFormat,
+  isSafeAssetFilename,
+  MAX_FONT_BYTES,
   MAX_IMAGE_BYTES,
+  normalizeAssetRelativePath,
   sanitizeIdentifier,
+  validateFileScopedS3Key,
 } from "../common/file-validation";
-import { buildExportJobPayload } from "./export-payload.helper";
+import {
+  buildDirectExportPayload,
+  buildExportJobPayload,
+} from "./export-payload.helper";
+import { ExportDirectDto } from "./dto/export-pdf.dto";
 
 @Injectable()
 export class EditorService {
@@ -100,6 +109,137 @@ export class EditorService {
   async extractSpans(fileId: string, page?: number) {
     const pdfBuffer = await this.downloadOriginalPdf(fileId);
     return this.engineService.extractSpans(pdfBuffer, page);
+  }
+
+  async extractStructure(fileId: string, page?: number) {
+    const pdfBuffer = await this.downloadOriginalPdf(fileId);
+    return this.engineService.extractStructure(pdfBuffer, page);
+  }
+
+  async getAsset(
+    fileId: string,
+    rawAssetPath: string,
+  ): Promise<{ buffer: Buffer; contentType: string }> {
+    const safeId = sanitizeIdentifier(fileId, "fileId");
+    const rel = normalizeAssetRelativePath(rawAssetPath);
+
+    if (/^(xref_\d+|page\d+_img\d+)\.(png|jpg|jpeg)$/i.test(rel)) {
+      const pdfBuffer = await this.downloadOriginalPdf(safeId);
+      return this.engineService.extractEmbeddedImage(pdfBuffer, rel);
+    }
+
+    let key: string;
+    let contentType: string;
+
+    if (rel.startsWith("assets/")) {
+      const ext = validateFileScopedS3Key(rel, safeId, "assets");
+      key = rel;
+      contentType = ext === "png" ? "image/png" : "image/jpeg";
+    } else if (rel.startsWith("fonts/")) {
+      const ext = validateFileScopedS3Key(rel, safeId, "fonts");
+      key = rel;
+      contentType = ext === "otf" ? "font/otf" : "font/ttf";
+    } else if (isSafeAssetFilename(rel)) {
+      if (/\.(ttf|otf)$/i.test(rel)) {
+        key = `fonts/${safeId}/${rel}`;
+        const ext = validateFileScopedS3Key(key, safeId, "fonts");
+        contentType = ext === "otf" ? "font/otf" : "font/ttf";
+      } else {
+        key = `assets/${safeId}/${rel}`;
+        const ext = validateFileScopedS3Key(key, safeId, "assets");
+        contentType = ext === "png" ? "image/png" : "image/jpeg";
+      }
+    } else {
+      throw new BadRequestException("Unsupported asset path");
+    }
+
+    try {
+      const res = await s3Client.send(
+        new GetObjectCommand({ Bucket: bucketName, Key: key }),
+      );
+      if (!res.Body) {
+        throw new NotFoundException(`Asset not found: ${rel}`);
+      }
+      const bytes = await res.Body.transformToByteArray();
+      return { buffer: Buffer.from(bytes), contentType };
+    } catch (err: any) {
+      if (this.isS3NotFound(err)) {
+        throw new NotFoundException(`Asset not found: ${rel}`);
+      }
+      throw err;
+    }
+  }
+
+  async uploadFont(fileId: string, file: Express.Multer.File) {
+    if (!file) throw new BadRequestException("Font file missing");
+    const safeId = await this.ensureOriginalExists(fileId);
+    const ext = detectFontFormat(file.buffer, MAX_FONT_BYTES);
+    const contentType = ext === "otf" ? "font/otf" : "font/ttf";
+    const key = `fonts/${safeId}/${uuidv4()}.${ext}`;
+
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+        Body: file.buffer,
+        ContentType: contentType,
+      }),
+    );
+
+    return { key };
+  }
+
+  async uploadImage(fileId: string, file: Express.Multer.File) {
+    if (!file) throw new BadRequestException("Image file missing");
+    const safeId = await this.ensureOriginalExists(fileId);
+    const ext = detectImageFormat(file.buffer, MAX_IMAGE_BYTES);
+    const contentType = ext === "png" ? "image/png" : "image/jpeg";
+    const key = `assets/${safeId}/${uuidv4()}.${ext}`;
+
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: bucketName,
+        Key: key,
+        Body: file.buffer,
+        ContentType: contentType,
+      }),
+    );
+
+    const url = await getSignedUrl(
+      s3Client,
+      new GetObjectCommand({ Bucket: bucketName, Key: key }),
+      { expiresIn: 3600 },
+    );
+
+    return { key, url };
+  }
+
+  async exportDirect(dto: ExportDirectDto): Promise<{
+    pdfBytes: Buffer;
+    fileId: string;
+    audit: any[];
+  }> {
+    const safeId = sanitizeIdentifier(dto.fileId, "fileId");
+    const pdfBuffer = await this.downloadOriginalPdf(safeId);
+    const payload = await buildDirectExportPayload({
+      fileId: safeId,
+      pdfBuffer,
+      annotations: dto.annotations,
+      modifications: dto.modifications,
+      formValues: dto.formValues,
+      fontMappings: dto.fontMappings,
+      password: dto.password,
+      s3: s3Client,
+      bucket: bucketName,
+      engineService: this.engineService,
+    });
+
+    const { pdfBytes, audit } = await this.engineService.applyEdits(
+      pdfBuffer,
+      payload,
+    );
+
+    return { pdfBytes, fileId: safeId, audit };
   }
 
   async saveAnnotations(sessionId: string, page: number, annotations: any[]) {

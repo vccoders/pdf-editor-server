@@ -25,12 +25,17 @@ async function bootstrap() {
   app.enableCors({
     origin: Array.from(new Set([...defaultOrigins, ...extraOrigins])),
     credentials: true,
+    exposedHeaders: ["Content-Disposition"],
   });
 
   app.use(json({ limit: "6mb" }));
   app.use(urlencoded({ extended: true, limit: "6mb" }));
   app.use(compression());
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: "cross-origin" },
+    }),
+  );
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,

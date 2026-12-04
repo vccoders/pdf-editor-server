@@ -4,7 +4,10 @@ import {
   IsIn,
   IsArray,
   IsBoolean,
+  IsNotEmpty,
   ArrayMaxSize,
+  IsObject,
+  MaxLength,
 } from "class-validator";
 
 export class ExportPdfDto {
@@ -16,6 +19,15 @@ export class ExportPdfDto {
   @IsOptional()
   formValues?: any;
 
+  @IsObject()
+  @IsOptional()
+  fontMappings?: Record<string, string>;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(128)
+  password?: string;
+
   @IsArray()
   @ArrayMaxSize(500)
   @IsOptional()
@@ -24,4 +36,33 @@ export class ExportPdfDto {
   @IsBoolean()
   @IsOptional()
   sync?: boolean;
+}
+
+export class ExportDirectDto {
+  @IsString()
+  @IsNotEmpty()
+  fileId!: string;
+
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsOptional()
+  annotations?: any[];
+
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsOptional()
+  modifications?: any[];
+
+  @IsObject()
+  @IsOptional()
+  formValues?: Record<string, any>;
+
+  @IsObject()
+  @IsOptional()
+  fontMappings?: Record<string, string>;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(128)
+  password?: string;
 }

@@ -14,7 +14,13 @@ import {
 import { PrismaService } from "../prisma/prisma.service";
 import { bucketName, s3Client } from "./s3-client";
 
-const EDITOR_S3_PREFIXES = ["originals/", "signatures/", "exports/"] as const;
+const EDITOR_S3_PREFIXES = [
+  "originals/",
+  "signatures/",
+  "assets/",
+  "fonts/",
+  "exports/",
+] as const;
 const S3_DELETE_BATCH_SIZE = 1000;
 
 export interface CleanupSummary {

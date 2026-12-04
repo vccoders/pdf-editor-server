@@ -3,6 +3,7 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
 } from "@nestjs/common";
 import { spawn } from "child_process";
 import * as fs from "fs/promises";
@@ -10,6 +11,7 @@ import * as os from "os";
 import * as path from "path";
 import { v4 as uuidv4 } from "uuid";
 import {
+  isSafeAssetFilename,
   MAX_PDF_BYTES_DEFAULT,
   validatePdfBytes,
 } from "../common/file-validation";
@@ -29,6 +31,7 @@ export class EngineService {
 
   // Concurrency = 1 mutex to keep peak RAM safe inside 512 MB containers
   private lockChain: Promise<void> = Promise.resolve();
+  private cachedPythonBin: string | null = null;
 
   private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
     let release!: () => void;
@@ -45,15 +48,107 @@ export class EngineService {
     }
   }
 
+  private async probePythonPymupdf(binPath: string): Promise<{
+    ok: boolean;
+    version?: string;
+    error?: string;
+  }> {
+    return new Promise((resolve) => {
+      let stdout = "";
+      let stderr = "";
+      const child = spawn(
+        binPath,
+        [
+          "-c",
+          'import json, pymupdf; print(json.dumps({"version": pymupdf.__version__}))',
+        ],
+        { env: { ...process.env, PYTHONUNBUFFERED: "1" } },
+      );
+
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve({ ok: false, error: "Python health check timed out" });
+      }, 5000);
+
+      child.stdout.on("data", (d: Buffer) => {
+        stdout += d.toString();
+      });
+      child.stderr.on("data", (d: Buffer) => {
+        if (stderr.length < 2048) stderr += d.toString();
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, error: err.message });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          resolve({
+            ok: false,
+            error: stderr.trim() || `Exited with code ${code}`,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim());
+          resolve({ ok: true, version: parsed.version });
+        } catch {
+          resolve({ ok: true });
+        }
+      });
+    });
+  }
+
   private async resolvePythonBin(): Promise<string> {
     if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
-    const venvPython = path.join(this.rootDir, ".venv", "bin", "python3");
-    try {
-      await fs.access(venvPython);
-      return venvPython;
-    } catch {
-      return "python3";
+    if (this.cachedPythonBin) return this.cachedPythonBin;
+
+    const candidates = [
+      path.join(this.rootDir, ".venv", "bin", "python3"),
+      "/app/.venv/bin/python3",
+      "/opt/render/project/src/.venv/bin/python3",
+      "python3",
+    ];
+
+    for (const candidate of candidates) {
+      if (candidate !== "python3") {
+        try {
+          await fs.access(candidate);
+        } catch {
+          continue;
+        }
+      }
+      const probe = await this.probePythonPymupdf(candidate);
+      if (probe.ok) {
+        this.cachedPythonBin = candidate;
+        return candidate;
+      }
     }
+
+    return "python3";
+  }
+
+  async checkHealth(): Promise<{
+    ok: boolean;
+    engine: string;
+    version?: string;
+    error?: string;
+  }> {
+    const pyBin = await this.resolvePythonBin();
+    const probe = await this.probePythonPymupdf(pyBin);
+    if (!probe.ok) {
+      this.cachedPythonBin = null;
+      return {
+        ok: false,
+        engine: "pymupdf",
+        error: probe.error || "pymupdf unavailable",
+      };
+    }
+    return {
+      ok: true,
+      engine: "pymupdf",
+      version: probe.version,
+    };
   }
 
   private async execPython(
@@ -124,8 +219,9 @@ export class EngineService {
     validatePdfBytes(buf, this.maxFileBytes);
   }
 
-  async extractSpans(
+  private async runSpanExtractor(
     pdfBuffer: Buffer | Uint8Array,
+    mode: "spans" | "structure",
     page?: number,
   ): Promise<any> {
     this.validatePdfBuffer(pdfBuffer);
@@ -136,10 +232,18 @@ export class EngineService {
       const tmpPdf = path.join(jobDir, "input.pdf");
       try {
         await fs.writeFile(tmpPdf, pdfBuffer);
-        const args = page !== undefined ? [tmpPdf, String(page)] : [tmpPdf];
+        const args = [tmpPdf];
+        if (mode === "structure") {
+          args.push("--mode", "structure");
+        }
+        if (page !== undefined) {
+          args.push(String(page));
+        }
         const out = await this.execPython("extract_spans.py", args);
         const parsed = JSON.parse(out);
-        if (parsed.pageCount > this.maxPages) {
+        const pageCount =
+          parsed.pageCount ?? parsed.metadata?.number_of_pages ?? 0;
+        if (pageCount > this.maxPages) {
           throw new BadRequestException(
             `PDF exceeds max page limit (${this.maxPages})`,
           );
@@ -163,12 +267,78 @@ export class EngineService {
     });
   }
 
+  async extractSpans(
+    pdfBuffer: Buffer | Uint8Array,
+    page?: number,
+  ): Promise<any> {
+    return this.runSpanExtractor(pdfBuffer, "spans", page);
+  }
+
+  async extractStructure(
+    pdfBuffer: Buffer | Uint8Array,
+    page?: number,
+  ): Promise<any> {
+    return this.runSpanExtractor(pdfBuffer, "structure", page);
+  }
+
+  async extractEmbeddedImage(
+    pdfBuffer: Buffer | Uint8Array,
+    assetName: string,
+  ): Promise<{ buffer: Buffer; contentType: string }> {
+    this.validatePdfBuffer(pdfBuffer);
+    if (!isSafeAssetFilename(assetName)) {
+      throw new BadRequestException("Invalid asset identifier");
+    }
+
+    return this.runExclusive(async () => {
+      const jobDir = path.join(this.tmpDir, `job_img_${uuidv4()}`);
+      await fs.mkdir(jobDir, { recursive: true });
+      const tmpPdf = path.join(jobDir, "input.pdf");
+      const outImg = path.join(jobDir, "extracted.bin");
+      try {
+        await fs.writeFile(tmpPdf, pdfBuffer);
+        const out = await this.execPython("extract_spans.py", [
+          tmpPdf,
+          "--extract-image",
+          assetName,
+          outImg,
+        ]);
+        const meta = JSON.parse(out);
+        const buffer = await fs.readFile(outImg);
+        return {
+          buffer,
+          contentType: meta.contentType || "image/png",
+        };
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+        if (
+          err.message?.includes("not found") ||
+          err.message?.includes("out of bounds") ||
+          err.message?.includes("not an image")
+        ) {
+          throw new NotFoundException(`Embedded image not found: ${assetName}`);
+        }
+        if (err.message?.includes("ValueError")) {
+          throw new BadRequestException(err.message);
+        }
+        throw new InternalServerErrorException(
+          `Image extraction failed: ${err.message}`,
+        );
+      } finally {
+        await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+  }
+
   async applyEdits(
     pdfBuffer: Buffer | Uint8Array,
     payload: {
       edits?: any[];
       overlays?: any[];
       formValues?: Record<string, any>;
+      fontMappings?: Record<string, string>;
+      customFontFiles?: Record<string, string>;
+      password?: string;
       assets?: Record<string, Buffer>;
     },
   ): Promise<{ pdfBytes: Buffer; audit: any[] }> {
