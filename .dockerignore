@@ -11,5 +11,4 @@ temp
 *.tmp
 *.log
 __pycache__
-docs
 src/**/*.spec.ts
