@@ -202,12 +202,14 @@ def span_to_text_element(sp: dict[str, Any]) -> dict[str, Any]:
         "width": round(max(0.1, float(x1) - float(x0)), 3),
         "height": round(max(0.1, float(y1) - float(y0)), 3),
         "fontId": sp["fontId"],
+        "fontFamily": sp.get("baseFont", ""),
         "fontSize": sp["size"],
         "color": sp["colorHex"],
         "fontWeight": "bold" if sp.get("bold") else "normal",
         "fontStyle": "italic" if sp.get("italic") else "normal",
         "letterSpacing": 0,
         "rotation": sp.get("rotation", 0),
+        "flags": sp.get("flags", 0),
     }
 
 

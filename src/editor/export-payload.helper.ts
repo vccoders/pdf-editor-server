@@ -19,6 +19,13 @@ export interface EmbeddedImageExtractor {
   ): Promise<{ buffer: Buffer; contentType: string }>;
 }
 
+export interface StructureExtractor {
+  extractStructure(
+    pdfBuffer: Buffer | Uint8Array,
+    page?: number,
+  ): Promise<any>;
+}
+
 export interface AnnotationRecordLike {
   page: number;
   annotations: unknown;
@@ -35,6 +42,59 @@ export interface PreparedExportPayload {
 }
 
 const EMBEDDED_IMG_NAME_RE = /^(xref_\d+|page\d+_img\d+)\.(png|jpg|jpeg)$/i;
+
+function isImageModification(mod: any): boolean {
+  return (
+    mod.type === "image" ||
+    Boolean(mod.imageSrc || mod.imageData) ||
+    mod.mode === "image-replace" ||
+    mod.mode === "image-delete"
+  );
+}
+
+/**
+ * Returns true when at least one text modification is missing a styling field
+ * that could be recovered from the original PDF structure via originalId.
+ * We only attempt extraction when at least one entry has an originalId to look up.
+ */
+function needsOriginalLookup(modifications: any[]): boolean {
+  return modifications.some(
+    (m) =>
+      m &&
+      typeof m === "object" &&
+      !isImageModification(m) &&
+      typeof m.originalId === "string" &&
+      m.originalId.length > 0 &&
+      (
+        !m.fontId ||
+        !m.fontName ||
+        m.color === undefined ||
+        m.color === null ||
+        m.fontSize === undefined
+      ),
+  );
+}
+
+/**
+ * Extracts the document structure once and builds a Map keyed by element id,
+ * covering textElements and paragraphElements from every page.
+ */
+async function buildElementMap(
+  pdfBuffer: Buffer,
+  engineService: StructureExtractor,
+): Promise<Map<string, any>> {
+  const structure = await engineService.extractStructure(pdfBuffer);
+  const map = new Map<string, any>();
+  for (const page of structure.pages ?? []) {
+    for (const el of [
+      ...(page.textElements ?? []),
+      ...(page.paragraphElements ?? []),
+    ]) {
+      if (el.id) map.set(el.id, el);
+    }
+  }
+  return map;
+}
 
 async function fetchS3Buffer(
   s3: S3Client,
@@ -345,7 +405,7 @@ export async function buildDirectExportPayload(params: {
   password?: string;
   s3: S3Client;
   bucket: string;
-  engineService?: EmbeddedImageExtractor;
+  engineService?: EmbeddedImageExtractor & StructureExtractor;
 }): Promise<PreparedExportPayload> {
   const {
     fileId,
@@ -367,6 +427,13 @@ export async function buildDirectExportPayload(params: {
     string,
     { filename?: string; inlineDataUrl?: string }
   >();
+
+  // Lazily extract document structure once if any text modification is missing
+  // styling fields that can be recovered from the original PDF via originalId.
+  const elementMap: Map<string, any> =
+    engineService && needsOriginalLookup(modifications)
+      ? await buildElementMap(pdfBuffer as Buffer, engineService)
+      : new Map();
 
   for (const mod of modifications) {
     if (!mod || typeof mod !== "object") continue;
@@ -441,6 +508,11 @@ export async function buildDirectExportPayload(params: {
       continue;
     }
 
+    // Look up the original element's styling when this modification omits fields.
+    // `orig` is only populated when originalId is present and was found in the
+    // extracted structure — explicit values in `mod` always take precedence.
+    const orig = mod.originalId ? elementMap.get(mod.originalId) : undefined;
+
     edits.push({
       page,
       mode: mod.mode === "paragraph" ? "paragraph" : "line",
@@ -448,15 +520,16 @@ export async function buildDirectExportPayload(params: {
       originalBbox: origBbox,
       targetBbox: targetBbox || origBbox,
       newText: mod.newText !== undefined ? String(mod.newText) : "",
-      fontId: mod.fontId,
-      fontName: mod.fontName,
-      fontWeight: mod.fontWeight,
-      fontStyle: mod.fontStyle,
-      fontSize: mod.fontSize ?? 12,
-      color: mod.color ?? "#000000",
+      fontId:        mod.fontId        ?? orig?.fontId,
+      fontName:      mod.fontName      ?? orig?.fontFamily ?? orig?.fontName,
+      fontWeight:    mod.fontWeight    ?? orig?.fontWeight,
+      fontStyle:     mod.fontStyle     ?? orig?.fontStyle,
+      fontSize:      mod.fontSize      ?? orig?.fontSize   ?? 12,
+      color:         mod.color         ?? orig?.color       ?? "#000000",
+      flags:         mod.flags         ?? orig?.flags,
       letterSpacing: mod.letterSpacing ?? 0,
-      rotation: mod.rotation,
-      coordSystem: "top-left",
+      rotation:      mod.rotation,
+      coordSystem:   "top-left",
     });
   }
 
