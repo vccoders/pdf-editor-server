@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from io import BytesIO
 from pathlib import Path
 from typing import Optional, Tuple
 import pymupdf
@@ -19,6 +20,12 @@ SYSTEM_FONT_DIRS = [
 
 _FONT_FILE_CACHE: Optional[dict[str, Path]] = None
 _FONT_MAP_CACHE: Optional[dict] = None
+
+# Cache for extracted TTC face bytes: (ttc_path, face_index) -> bytes
+_TTC_FACE_CACHE: dict[tuple[str, int], bytes] = {}
+
+# Index of TTC files and their faces: ttc_path -> list of (ps_name_normalized, full_name_normalized, face_index)
+_TTC_INDEX_CACHE: Optional[dict[str, list[tuple[str, str, int]]]] = None
 
 
 def load_font_map() -> dict:
@@ -103,6 +110,104 @@ def _scan_font_files() -> dict[str, Path]:
     return index
 
 
+def _build_ttc_index() -> dict[str, list[tuple[str, str, int]]]:
+    """
+    Build an index of all TTC files mapping to their face list.
+    Returns: { ttc_path_str -> [(ps_name_norm, full_name_norm, face_index), ...] }
+    """
+    global _TTC_INDEX_CACHE
+    if _TTC_INDEX_CACHE is not None:
+        return _TTC_INDEX_CACHE
+
+    result: dict[str, list[tuple[str, str, int]]] = {}
+    try:
+        from fontTools.ttLib.ttCollection import TTCollection
+    except ImportError:
+        _TTC_INDEX_CACHE = result
+        return result
+
+    index = _scan_font_files()
+    ttc_paths: set[str] = set()
+    for p in index.values():
+        if p.suffix.lower() == ".ttc":
+            ttc_paths.add(str(p))
+
+    for ttc_path in ttc_paths:
+        try:
+            ttc = TTCollection(ttc_path)
+            faces: list[tuple[str, str, int]] = []
+            for i, face in enumerate(ttc.fonts):
+                name_table = face["name"]
+                # PostScript name (ID 6)
+                ps_rec = name_table.getName(6, 3, 1, 0x0409) or name_table.getName(6, 1, 0, 0)
+                # Full name (ID 4)
+                full_rec = name_table.getName(4, 3, 1, 0x0409) or name_table.getName(4, 1, 0, 0)
+                ps_norm = normalize_key(str(ps_rec)) if ps_rec else ""
+                full_norm = normalize_key(str(full_rec)) if full_rec else ""
+                faces.append((ps_norm, full_norm, i))
+            result[ttc_path] = faces
+        except Exception:
+            continue
+
+    _TTC_INDEX_CACHE = result
+    return result
+
+
+def _extract_ttc_face_bytes(ttc_path: str, face_index: int) -> Optional[bytes]:
+    """Extract a single face from a TTC file as TTF bytes."""
+    cache_key = (ttc_path, face_index)
+    if cache_key in _TTC_FACE_CACHE:
+        return _TTC_FACE_CACHE[cache_key]
+    try:
+        from fontTools.ttLib.ttCollection import TTCollection
+        ttc = TTCollection(ttc_path)
+        if face_index < 0 or face_index >= len(ttc.fonts):
+            return None
+        buf = BytesIO()
+        ttc.fonts[face_index].save(buf)
+        face_bytes = buf.getvalue()
+        _TTC_FACE_CACHE[cache_key] = face_bytes
+        return face_bytes
+    except Exception:
+        return None
+
+
+def _find_ttc_face(ttc_path: str, bold: bool, italic: bool) -> Optional[int]:
+    """
+    Find the best matching face index inside a TTC file for the requested style.
+    Matches by PostScript/full name containing bold/italic keywords.
+    Falls back to face 0 if no better match.
+    """
+    ttc_index = _build_ttc_index()
+    faces = ttc_index.get(str(ttc_path))
+    if not faces:
+        return 0
+
+    def _face_matches(ps: str, full: str) -> bool:
+        name = ps or full
+        has_bold = any(k in name for k in ("bold", "heavy", "black", "semibold", "demibold"))
+        has_italic = any(k in name for k in ("italic", "oblique"))
+        # Exclude condensed/ultra/light/thin variants unless no choice
+        is_variant = any(k in name for k in ("condensed", "ultralight", "light", "thin", "medium"))
+        if is_variant:
+            return False
+        return has_bold == bold and has_italic == italic
+
+    for ps_norm, full_norm, idx in faces:
+        if _face_matches(ps_norm, full_norm):
+            return idx
+
+    # Relaxed: allow variants if strict match not found
+    for ps_norm, full_norm, idx in faces:
+        name = ps_norm or full_norm
+        has_bold = any(k in name for k in ("bold", "heavy", "black", "semibold", "demibold"))
+        has_italic = any(k in name for k in ("italic", "oblique"))
+        if has_bold == bold and has_italic == italic:
+            return idx
+
+    return 0
+
+
 def _style_suffixes(bold: bool, italic: bool) -> list[str]:
     if bold and italic:
         return ["bolditalic", "boldoblique", "bi", "z", ""]
@@ -136,6 +241,21 @@ def find_font_file(family_candidates: list[str], bold: bool, italic: bool) -> Op
                     continue
                 return path
     return None
+
+
+def load_font_from_path(path: Path, bold: bool = False, italic: bool = False) -> Optional[pymupdf.Font]:
+    """
+    Load a pymupdf.Font from a file path.
+    For TTC files, extracts the correct face for the requested bold/italic style
+    instead of always loading face 0.
+    """
+    if path.suffix.lower() == ".ttc":
+        face_index = _find_ttc_face(str(path), bold, italic)
+        face_bytes = _extract_ttc_face_bytes(str(path), face_index or 0)
+        if face_bytes:
+            return pymupdf.Font(fontbuffer=face_bytes)
+        # Fallback: load file directly (gets face 0)
+    return pymupdf.Font(fontfile=str(path))
 
 
 def font_covers_text(font: pymupdf.Font, text: str) -> bool:
@@ -203,7 +323,7 @@ def resolve_font(
             path = find_font_file([cand], bold, italic)
             if path:
                 try:
-                    loaded = pymupdf.Font(fontfile=str(path))
+                    loaded = load_font_from_path(path, bold, italic)
                     if font_covers_text(loaded, text):
                         return loaded, f"{tag_prefix}:{path.name}"
                 except Exception:
@@ -256,11 +376,11 @@ def resolve_font(
                 break
 
     if mono:
-        candidates.extend(["Liberation Mono", "Courier New", "Cousine"])
+        candidates.extend(["Courier New", "Andale Mono", "Menlo", "Liberation Mono"])
     elif serif:
-        candidates.extend(["Liberation Serif", "Times New Roman", "Tinos"])
+        candidates.extend(["Times New Roman", "Georgia", "Palatino", "Liberation Serif"])
     else:
-        candidates.extend(["Liberation Sans", "Arial", "Carlito", "Helvetica"])
+        candidates.extend(["Arial", "Helvetica Neue", "Helvetica", "Liberation Sans"])
 
     candidates.extend(font_map.get("fallback", []))
 
