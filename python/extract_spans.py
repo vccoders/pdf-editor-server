@@ -8,10 +8,12 @@ import pymupdf
 
 from font_resolver import (
     build_page_font_xref_map,
+    build_page_xref_name_map,
     clean_font_family,
     extract_font_bytes_for_web,
     get_pdf_font_weight,
     is_standard_pdf_font,
+    lookup_page_font_xref,
     normalize_key,
     parse_font_weight,
     parse_style_flags,
@@ -379,6 +381,7 @@ def extract_document_data(
                 continue
             page = doc[page_idx]
             xref_map = build_page_font_xref_map(page)
+            xref_name_map = build_page_xref_name_map(page)
             raw_dict = page.get_text("rawdict")
             page_spans: list[dict[str, Any]] = []
             span_counter = 0
@@ -400,17 +403,19 @@ def extract_document_data(
                             txt = sp.get("text", "").replace("\u00a0", " ")
                         if not txt or not txt.strip():
                             continue
-                        font_name = sp.get("font", "Helvetica")
-                        base_font, is_subset = strip_subset_prefix(font_name)
-                        clean_fam = clean_font_family(base_font)
+                        raw_font_name = sp.get("font", "Helvetica")
+                        raw_base_font, is_subset = strip_subset_prefix(raw_font_name)
                         flags = int(sp.get("flags", 0))
+                        font_xref = lookup_page_font_xref(xref_map, raw_font_name)
+                        base_font = xref_name_map.get(font_xref, raw_base_font) if font_xref else raw_base_font
+                        font_name = base_font if font_xref else raw_font_name
+                        clean_fam = clean_font_family(base_font)
                         bold, italic, _serif, _mono = parse_style_flags(base_font, flags)
                         weight = parse_font_weight(base_font, flags)
                         color_int = int(sp.get("color", 0))
                         rgb = [round(c, 4) for c in pymupdf.sRGB_to_pdf(color_int)]
                         alpha_int = int(sp.get("alpha", 255))
                         opacity = round(max(0.0, min(1.0, alpha_int / 255.0)), 3)
-                        font_xref = xref_map.get(font_name) or xref_map.get(base_font)
                         font_id = make_font_entry(doc, font_name, base_font, flags, font_xref, font_catalog)
                         if font_id in font_catalog:
                             weight = font_catalog[font_id]["weight"]

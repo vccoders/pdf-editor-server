@@ -444,6 +444,61 @@ def build_page_font_xref_map(page: pymupdf.Page) -> dict[str, int]:
     return mapping
 
 
+def build_page_xref_name_map(page: pymupdf.Page) -> dict[int, str]:
+    """Map PDF font xref on a page to its untruncated BaseFont (without subset prefix)."""
+    mapping: dict[int, str] = {}
+    for entry in page.get_fonts(full=True):
+        xref = int(entry[0])
+        basefont = entry[3] or ""
+        if xref and basefont:
+            stripped, _ = strip_subset_prefix(basefont)
+            mapping.setdefault(xref, stripped or basefont)
+    return mapping
+
+
+def lookup_page_font_xref(page_font_xrefs: dict[str, int], font_name: str) -> Optional[int]:
+    """
+    Look up PDF font xref by exact name or prefix fallback.
+    MuPDF get_text('dict'/'rawdict') truncates font names at ~31 chars (e.g.
+    'AAAAAA+AnthropicSerifPrint-Regu' for 'AAAAAA+AnthropicSerifPrint-Regular').
+    """
+    if not font_name or not page_font_xrefs:
+        return None
+    stripped, _ = strip_subset_prefix(font_name)
+    hit = page_font_xrefs.get(font_name) or page_font_xrefs.get(stripped)
+    if hit:
+        return hit
+
+    norm_target = normalize_key(stripped)
+    if not norm_target:
+        return None
+
+    for k, xref in page_font_xrefs.items():
+        k_stripped, _ = strip_subset_prefix(k)
+        if normalize_key(k_stripped) == norm_target:
+            return xref
+
+    # Prefix match for truncated MuPDF font names (e.g. >= 16 chars or full raw >= 28 chars)
+    if len(stripped) >= 16 or len(font_name) >= 28:
+        for k, xref in page_font_xrefs.items():
+            k_stripped, _ = strip_subset_prefix(k)
+            k_norm = normalize_key(k_stripped)
+            if k_norm.startswith(norm_target) or k_stripped.lower().startswith(stripped.lower()):
+                return xref
+
+    if len(norm_target) >= 10:
+        matches = []
+        for k, xref in page_font_xrefs.items():
+            k_stripped, _ = strip_subset_prefix(k)
+            if normalize_key(k_stripped).startswith(norm_target):
+                matches.append(xref)
+        unique_matches = list(dict.fromkeys(matches))
+        if len(unique_matches) == 1:
+            return unique_matches[0]
+
+    return None
+
+
 def parse_tounicode_cmap(cmap_bytes: bytes) -> dict[int, int]:
     """Parse PDF /ToUnicode CMap stream into {source_code_or_cid: unicode_codepoint}."""
     text = cmap_bytes.decode("latin1", errors="ignore")
@@ -1112,7 +1167,13 @@ def extract_font_bytes_for_web(
                 xref = int(entry[0])
                 bfont = entry[3] or ""
                 stripped, _ = strip_subset_prefix(bfont)
-                if normalize_key(stripped) == norm_target or normalize_key(clean_font_family(stripped)) == norm_target:
+                n_stripped = normalize_key(stripped)
+                n_fam = normalize_key(clean_font_family(stripped))
+                if (
+                    n_stripped == norm_target
+                    or n_fam == norm_target
+                    or (len(norm_target) >= 16 and n_stripped.startswith(norm_target))
+                ):
                     target_xref = xref
                     target_name = bfont
                     break
@@ -1185,8 +1246,24 @@ def resolve_font(
     5. PyMuPDF built-in Base-14 fallback.
     """
     base_name, _is_subset = strip_subset_prefix(original_font_name)
+    # Resolve xref early (handles MuPDF-truncated font names) and recover untruncated base_name
+    xref = lookup_page_font_xref(page_font_xrefs, original_font_name)
+    if xref:
+        for k, k_xref in page_font_xrefs.items():
+            if k_xref == xref and len(k) > len(base_name) and not re.fullmatch(r"F\d+", k):
+                k_stripped, _ = strip_subset_prefix(k)
+                if len(k_stripped) >= len(base_name):
+                    base_name = k_stripped
+                    break
+
     orig_bold, orig_italic, serif, mono = parse_style_flags(base_name, flags)
     orig_weight = parse_font_weight(base_name, flags)
+    if orig_weight == 400 and xref:
+        pdf_w = get_pdf_font_weight(doc, xref)
+        if pdf_w is not None:
+            orig_weight = pdf_w
+            if orig_weight >= 600:
+                orig_bold = True
     bold = orig_bold if bold_override is None else bold_override
     italic = orig_italic if italic_override is None else italic_override
     target_weight = weight_override if weight_override is not None else (
@@ -1231,7 +1308,6 @@ def resolve_font(
         _mb, _mi, serif, mono = parse_style_flags(mapped_font_name, 0)
 
     # 3. Try embedded font (reconstructing ToUnicode cmap for subsets)
-    xref = page_font_xrefs.get(original_font_name) or page_font_xrefs.get(base_name)
     if prefer_embedded and xref and not style_changed and not mapped_font_name:
         repaired = reconstruct_embedded_font(doc, xref, base_name)
         if repaired:

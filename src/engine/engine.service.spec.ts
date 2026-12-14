@@ -503,4 +503,82 @@ doc.save(sys.argv[1], garbage=4, deflate=True)
       if (fs.existsSync(richTmp)) fs.unlinkSync(richTmp);
     }
   });
+
+  it("matches MuPDF-truncated >31-char embedded font names to their xref and preserves embedded font on export", async () => {
+    const longTmp = path.join(os.tmpdir(), `spec_longfont_${Date.now()}.pdf`);
+    execFileSync(pyBin, [
+      "-c",
+      `
+import os, sys, pymupdf
+doc = pymupdf.open()
+p = doc.new_page(width=400, height=200)
+fp = "/System/Library/Fonts/Supplemental/Arial.ttf"
+font = pymupdf.Font(fontfile=fp) if os.path.exists(fp) else pymupdf.Font("helv")
+tw = pymupdf.TextWriter(p.rect)
+tw.append(pymupdf.Point(40, 60), "Work Experience Education", font=font, fontsize=16.5)
+tw.write_text(p, color=(0, 0, 0))
+doc.subset_fonts()
+# Rename the BaseFont to a >31-char subset name so MuPDF rawdict truncates sp["font"]
+xref = p.get_fonts(full=True)[0][0]
+doc.xref_set_key(xref, "BaseFont", "/AAAAAA+LongCustomSerifPrint-Regular")
+df = doc.xref_get_key(xref, "DescendantFonts")
+if df[0] == "array":
+    dx = int(df[1].strip("[] ").split()[0])
+    doc.xref_set_key(dx, "BaseFont", "/AAAAAA+LongCustomSerifPrint-Regular")
+doc.save(sys.argv[1], garbage=4, deflate=True)
+`,
+      longTmp,
+    ]);
+
+    try {
+      const pdfBuf = fs.readFileSync(longTmp);
+      const structure = await engine.extractStructure(pdfBuf);
+      expect(structure.fonts[0].id).toMatch(/^xref_\d+$/);
+      expect(structure.fonts[0].isEmbedded).toBe(true);
+      expect(structure.fonts[0].name).toBe("LongCustomSerifPrint-Regular");
+
+      const el = structure.pages[0].textElements[0];
+      expect(el.fontId).toBe(structure.fonts[0].id);
+      expect(el.letterSpacing).toBe(0);
+
+      const { audit, pdfBytes } = await engine.applyEdits(pdfBuf, {
+        edits: [
+          {
+            page: 0,
+            mode: "line",
+            originalBbox: [
+              el.left,
+              el.top,
+              el.left + el.width,
+              el.top + el.height,
+            ],
+            targetBbox: [
+              el.left,
+              el.top,
+              el.left + el.width + 10,
+              el.top + el.height,
+            ],
+            newText: "Work Experiences",
+            fontId: el.fontId,
+            fontName: el.fontName,
+            fontFamily: el.fontFamily,
+            fontSize: el.fontSize,
+            color: el.color,
+            opacity: el.opacity,
+            flags: el.flags,
+            dir: el.dir,
+            rotation: el.rotation,
+            originalOrigin: el.origin,
+            coordSystem: "top-left",
+          },
+        ],
+      });
+
+      expect(audit[0].fontSource).toBe("embedded:LongCustomSerifPrint-Regular");
+      const after = await engine.extractStructure(pdfBytes);
+      expect(after.pages[0].textElements[0].origin[1]).toBeCloseTo(60, 1);
+    } finally {
+      if (fs.existsSync(longTmp)) fs.unlinkSync(longTmp);
+    }
+  });
 });
