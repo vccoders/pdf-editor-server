@@ -10,6 +10,7 @@ from font_resolver import (
     build_page_font_xref_map,
     clean_font_family,
     extract_font_bytes_for_web,
+    get_pdf_font_weight,
     is_standard_pdf_font,
     normalize_key,
     parse_font_weight,
@@ -29,27 +30,39 @@ def _estimate_letter_spacing(
     line_dir: list[float],
     fobj: pymupdf.Font | None,
     fsize: float,
+    is_embedded_font: bool = False,
 ) -> float:
-    """Estimate extra inter-character spacing (tracking / Tc) in PDF points."""
-    if fobj is None or len(chars) < 3 or fsize <= 0 or line_dir[0] <= 0.9:
+    """
+    Estimate genuine uniform character tracking (Tc) in PDF points.
+    Only runs against the exact reconstructed embedded font and checks pair-wise
+    consistency so fallback font width differences never produce fake tracking.
+    """
+    if not is_embedded_font or fobj is None or len(chars) < 4 or fsize <= 0 or line_dir[0] <= 0.9:
         return 0.0
     try:
-        x_start = float(chars[0]["origin"][0])
-        x_end = float(chars[-1]["origin"][0])
-        observed = x_end - x_start
-        if observed <= 0:
+        gaps: list[float] = []
+        for idx in range(len(chars) - 1):
+            c_cur = chars[idx]
+            c_nxt = chars[idx + 1]
+            ch = c_cur.get("c", "")
+            if not ch or ch == " " or not fobj.has_glyph(ord(ch)):
+                continue
+            dx = float(c_nxt["origin"][0]) - float(c_cur["origin"][0])
+            nat = fobj.text_length(ch, fontsize=fsize)
+            if nat <= 0 or dx <= 0:
+                continue
+            gaps.append(dx - nat)
+
+        if len(gaps) < 3:
             return 0.0
-        natural = 0.0
-        for c in chars[:-1]:
-            ch = c.get("c", "")
-            if ch:
-                natural += fobj.text_length(ch, fontsize=fsize)
-        if natural <= 0:
+        sorted_gaps = sorted(gaps)
+        med = sorted_gaps[len(sorted_gaps) // 2]
+        if abs(med) < 0.25 or abs(med) > fsize * 0.6:
             return 0.0
-        per_char = (observed - natural) / (len(chars) - 1)
-        if abs(per_char) < 0.15 or abs(per_char) > fsize * 0.8:
+        consistent = sum(1 for g in gaps if abs(g - med) <= 0.25)
+        if consistent / len(gaps) < 0.6:
             return 0.0
-        return round(per_char, 3)
+        return round(med, 3)
     except Exception:
         return 0.0
 
@@ -326,6 +339,12 @@ def make_font_entry(
 
     bold, italic, _serif, _mono = parse_style_flags(base_font or font_name, flags)
     weight = parse_font_weight(base_font or font_name, flags)
+    if weight == 400 and xref:
+        pdf_w = get_pdf_font_weight(doc, xref)
+        if pdf_w is not None:
+            weight = pdf_w
+            if weight >= 600:
+                bold = True
     family = clean_font_family(base_font or font_name)
 
     catalog[font_id] = {
@@ -348,7 +367,7 @@ def extract_document_data(
     doc = pymupdf.open(pdf_path)
     pages_out: list[dict[str, Any]] = []
     font_catalog: dict[str, dict[str, Any]] = {}
-    font_obj_cache: dict[str, pymupdf.Font | None] = {}
+    font_obj_cache: dict[str, tuple[pymupdf.Font | None, bool]] = {}
 
     try:
         if doc.needs_pass:
@@ -393,26 +412,27 @@ def extract_document_data(
                         opacity = round(max(0.0, min(1.0, alpha_int / 255.0)), 3)
                         font_xref = xref_map.get(font_name) or xref_map.get(base_font)
                         font_id = make_font_entry(doc, font_name, base_font, flags, font_xref, font_catalog)
+                        if font_id in font_catalog:
+                            weight = font_catalog[font_id]["weight"]
+                            bold = font_catalog[font_id]["bold"]
                         fsize = round(float(sp.get("size", 12.0)), 3)
 
                         if font_id not in font_obj_cache:
                             fobj: pymupdf.Font | None = None
+                            is_emb_obj = False
                             if font_xref:
                                 repaired = reconstruct_embedded_font(doc, font_xref, base_font)
                                 if repaired:
                                     try:
                                         fobj = pymupdf.Font(fontbuffer=repaired[0])
+                                        is_emb_obj = True
                                     except Exception:
                                         fobj = None
-                            if fobj is None:
-                                try:
-                                    fobj, _ = resolve_font(doc, xref_map, font_name, "", flags, prefer_embedded=False)
-                                except Exception:
-                                    fobj = None
-                            font_obj_cache[font_id] = fobj
+                            font_obj_cache[font_id] = (fobj, is_emb_obj)
 
+                        cached_fobj, is_emb_obj = font_obj_cache[font_id]
                         letter_spacing = _estimate_letter_spacing(
-                            chars, line_dir, font_obj_cache[font_id], fsize
+                            chars, line_dir, cached_fobj, fsize, is_embedded_font=is_emb_obj
                         )
 
                         raw_line_spans.append(

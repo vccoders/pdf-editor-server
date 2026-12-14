@@ -636,8 +636,10 @@ def _build_unicode_cmap_table(unicode_map: dict[int, str]) -> Any:
     return cmap_table
 
 
-def _ensure_browser_sfnt_tables(tt: Any, family_name: str, style_name: str) -> None:
-    """Ensure minimal OS/2, name, and post tables exist so browser OTS accepts @font-face."""
+def _ensure_browser_sfnt_tables(
+    tt: Any, family_name: str, style_name: str, weight: int = 400
+) -> None:
+    """Ensure minimal OS/2, name, and post tables exist and embedding is unrestricted for browser OTS."""
     from fontTools.ttLib import newTable
 
     if "name" not in tt or len(tt["name"].names) == 0:
@@ -671,7 +673,7 @@ def _ensure_browser_sfnt_tables(tt: Any, family_name: str, style_name: str) -> N
         upm = int(getattr(head, "unitsPerEm", 1000) or 1000)
         os2.version = 4
         os2.xAvgCharWidth = upm // 2
-        os2.usWeightClass = 400
+        os2.usWeightClass = weight
         os2.usWidthClass = 5
         os2.fsType = 0
         os2.ySubscriptXSize = upm // 2
@@ -709,6 +711,174 @@ def _ensure_browser_sfnt_tables(tt: Any, family_name: str, style_name: str) -> N
         os2.usBreakChar = 0x20
         os2.usMaxContext = 0
         tt["OS/2"] = os2
+    else:
+        # Unlock restricted fsType bits so browsers never reject @font-face
+        tt["OS/2"].fsType = 0
+
+
+def get_pdf_font_weight(doc: pymupdf.Document, xref: Optional[int]) -> Optional[int]:
+    """Inspect PDF FontDescriptor /FontWeight when font name lacks explicit weight suffix."""
+    if not xref or xref <= 0:
+        return None
+    try:
+        fd_type, fd_val = doc.xref_get_key(xref, "FontDescriptor")
+        if fd_type != "xref":
+            df_type, df_val = doc.xref_get_key(xref, "DescendantFonts")
+            if df_type == "array":
+                m = re.search(r"(\d+)\s+0\s+R", df_val)
+                if m:
+                    fd_type, fd_val = doc.xref_get_key(int(m.group(1)), "FontDescriptor")
+        if fd_type == "xref":
+            fd_xref = int(fd_val.split()[0])
+            fw_type, fw_val = doc.xref_get_key(fd_xref, "FontWeight")
+            if fw_type in ("int", "real"):
+                w = int(round(float(fw_val)))
+                if 100 <= w <= 950:
+                    return w
+    except Exception:
+        pass
+    return None
+
+
+def _parse_pdf_cid_widths(doc: pymupdf.Document, font_xref: int) -> dict[int, int]:
+    """Read /DescendantFonts[0] /W array into {cid: width_in_1000_units}."""
+    widths: dict[int, int] = {}
+    try:
+        df_type, df_val = doc.xref_get_key(font_xref, "DescendantFonts")
+        if df_type != "array":
+            return widths
+        m = re.search(r"(\d+)\s+0\s+R", df_val)
+        if not m:
+            return widths
+        desc_xref = int(m.group(1))
+        w_type, w_val = doc.xref_get_key(desc_xref, "W")
+        if w_type == "xref":
+            w_val = doc.xref_object(int(w_val.split()[0]))
+        elif w_type != "array":
+            return widths
+
+        # Tokenize numbers and sub-arrays in /W: [c [w1 w2 ...] c1 c2 w ...]
+        inner = w_val.strip()
+        if inner.startswith("[") and inner.endswith("]"):
+            inner = inner[1:-1]
+        tokens = re.findall(r"\[[^\]]*\]|-?\d+(?:\.\d+)?", inner)
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("["):
+                i += 1
+                continue
+            c_start = int(float(tok))
+            if i + 1 >= len(tokens):
+                break
+            nxt = tokens[i + 1]
+            if nxt.startswith("["):
+                arr_nums = [int(round(float(x))) for x in re.findall(r"-?\d+(?:\.\d+)?", nxt)]
+                for off, w in enumerate(arr_nums):
+                    widths[c_start + off] = w
+                i += 2
+            elif i + 2 < len(tokens):
+                c_end = int(float(nxt))
+                w_val_num = int(round(float(tokens[i + 2])))
+                for cid in range(c_start, min(c_end, c_start + 4096) + 1):
+                    widths[cid] = w_val_num
+                i += 3
+            else:
+                break
+    except Exception:
+        pass
+    return widths
+
+
+def _convert_cff_to_ttf(
+    cff: Any,
+    unicode_map: dict[int, str],
+    clean_fam: str,
+    style_name: str,
+    weight: int,
+    pdf_cid_widths: Optional[dict[int, int]] = None,
+    cid_to_gid: Optional[dict[int, int]] = None,
+) -> Optional[bytes]:
+    """
+    Convert a CFF FontSet (including CID-keyed CFF with /ROS) into a standard
+    TrueType .ttf with accurate FontMatrix UPM so browser OTS always accepts it.
+    """
+    try:
+        from fontTools.fontBuilder import FontBuilder
+        from fontTools.pens.cu2quPen import Cu2QuPen
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+    except ImportError:
+        return None
+
+    top = cff.topDictIndex[0]
+    fm = getattr(top, "FontMatrix", None) or [0.001, 0, 0, 0.001, 0, 0]
+    scale_x = abs(float(fm[0])) if fm and fm[0] else 0.001
+    upm = max(16, int(round(1.0 / scale_x)))
+
+    gorder = list(top.CharStrings.keys())
+    is_cid = hasattr(top, "ROS")
+    fd_select = getattr(top, "FDSelect", None)
+    fd_array = getattr(top, "FDArray", None)
+    top_priv = getattr(top, "Private", None)
+    top_default_w = int(getattr(top_priv, "defaultWidthX", 0) or 0) if top_priv else 0
+
+    gid_to_cid_w: dict[int, int] = {}
+    if pdf_cid_widths:
+        for cid, w_1000 in pdf_cid_widths.items():
+            gid = cid_to_gid.get(cid, cid) if cid_to_gid else cid
+            gid_to_cid_w[gid] = int(round(w_1000 * upm / 1000.0))
+
+    glyphs: dict[str, Any] = {}
+    metrics: dict[str, tuple[int, int]] = {}
+
+    for gid, gn in enumerate(gorder):
+        cs = top.CharStrings[gn]
+        if is_cid and fd_select is not None and fd_array is not None:
+            try:
+                fd_idx = fd_select[gid]
+                fd_priv = getattr(fd_array[fd_idx], "Private", None)
+                if fd_priv is not None:
+                    cs.private = fd_priv
+            except Exception:
+                pass
+        cs.decompile()
+        tt_pen = TTGlyphPen(None)
+        cu_pen = Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=True)
+        cs.draw(cu_pen)
+        glyphs[gn] = tt_pen.glyph()
+
+        w = getattr(cs, "width", None)
+        if w is None and gid in gid_to_cid_w:
+            w = gid_to_cid_w[gid]
+        elif w is None:
+            priv = getattr(cs, "private", top_priv)
+            w = int(getattr(priv, "defaultWidthX", top_default_w) or top_default_w) if priv else top_default_w
+        metrics[gn] = (max(0, int(round(w))), 0)
+
+    bmp = {cp: gn for cp, gn in unicode_map.items() if 0 < cp <= 0xFFFF and gn in glyphs}
+    if 0x00A0 in bmp and 0x0020 not in bmp:
+        bmp[0x0020] = bmp[0x00A0]
+    elif 0x0020 in bmp and 0x00A0 not in bmp:
+        bmp[0x00A0] = bmp[0x0020]
+    if not bmp:
+        return None
+
+    bbox = getattr(top, "FontBBox", None) or [0, -int(upm * 0.25), upm, int(upm * 0.9)]
+    fb = FontBuilder(upm, isTTF=True)
+    fb.setupGlyphOrder(gorder)
+    fb.setupCharacterMap(bmp)
+    fb.setupGlyf(glyphs)
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=int(bbox[3]), descent=int(bbox[1]))
+    fb.setupNameTable({"familyName": clean_fam, "styleName": style_name})
+    fb.setupOS2(usWeightClass=weight, fsType=0)
+    fb.setupPost()
+    tt = fb.font
+    if any(cp > 0xFFFF for cp in unicode_map):
+        tt["cmap"] = _build_unicode_cmap_table(unicode_map)
+    out = BytesIO()
+    tt.save(out)
+    return out.getvalue()
 
 
 def _extract_tounicode_for_xref(doc: pymupdf.Document, xref: int) -> dict[int, int]:
@@ -757,9 +927,14 @@ def reconstruct_embedded_font(
 
     clean_fam = clean_font_family(base_font_name or bname or "PDFFont")
     bold, italic, _, _ = parse_style_flags(base_font_name or bname or "")
+    pdf_w = get_pdf_font_weight(doc, xref)
+    weight = pdf_w if pdf_w is not None else parse_font_weight(base_font_name or bname or "")
+    if weight >= 600:
+        bold = True
     style_name = "Bold Italic" if (bold and italic) else ("Bold" if bold else ("Italic" if italic else "Regular"))
     cid_to_gid = _parse_cid_to_gid_map(doc, xref)
     enc_cp, enc_gname = _parse_simple_encoding(doc, xref)
+    pdf_cid_widths = _parse_pdf_cid_widths(doc, xref) if ftype == "Type0" else {}
     is_type0 = ftype == "Type0"
 
     is_sfnt = buf[:4] in (b"\x00\x01\x00\x00", b"true", b"OTTO")
@@ -820,33 +995,56 @@ def reconstruct_embedded_font(
                                 cp = enc_cp.get(mac_code, mac_code)
                                 if gn in gset and _has_real_glyph(tt, gn, cp):
                                     unicode_map.setdefault(cp, gn)
+                        elif sub.platformID == 3 and sub.platEncID == 0:
+                            for sym_code, gn in sub.cmap.items():
+                                cp = enc_cp.get(sym_code & 0xFF, sym_code & 0xFF)
+                                if gn in gset and _has_real_glyph(tt, gn, cp):
+                                    unicode_map.setdefault(cp, gn)
 
             if unicode_map:
-                tt["cmap"] = _build_unicode_cmap_table(unicode_map)
-                _ensure_browser_sfnt_tables(tt, clean_fam, style_name)
-                out = BytesIO()
-                tt.save(out)
-                out_ext = "otf" if tt.sfntVersion == "OTTO" else "ttf"
-                result = (out.getvalue(), out_ext)
+                # If SFNT contains a CID-keyed CFF table (ROS), convert to TrueType so browser OTS accepts it
+                if "CFF " in tt and hasattr(tt["CFF "].cff.topDictIndex[0], "ROS"):
+                    ttf_bytes = _convert_cff_to_ttf(
+                        tt["CFF "].cff,
+                        unicode_map,
+                        clean_fam,
+                        style_name,
+                        weight,
+                        pdf_cid_widths=pdf_cid_widths,
+                        cid_to_gid=cid_to_gid,
+                    )
+                    if ttf_bytes:
+                        result = (ttf_bytes, "ttf")
+                if result is None:
+                    tt["cmap"] = _build_unicode_cmap_table(unicode_map)
+                    _ensure_browser_sfnt_tables(tt, clean_fam, style_name, weight)
+                    out = BytesIO()
+                    tt.save(out)
+                    out_ext = "otf" if tt.sfntVersion == "OTTO" else "ttf"
+                    result = (out.getvalue(), out_ext)
         except Exception:
             result = None
 
     elif ext in ("cid", "cff") or (len(buf) >= 2 and buf[0] == 1 and buf[1] == 0):
-        # Raw CFF stream: wrap in a valid OTTO OpenType font
+        # Raw CFF stream: convert to standard TrueType .ttf (handles FontMatrix UPM & CID-keyed CFF for browser OTS)
         try:
             cff = CFFFontSet()
             cff.decompile(BytesIO(buf), None)
             top = cff.topDictIndex[0]
             gorder = list(top.CharStrings.keys())
             is_cid_cff = hasattr(top, "ROS")
-            metrics: dict[str, tuple[int, int]] = {}
+            fd_select = getattr(top, "FDSelect", None)
+            fd_array = getattr(top, "FDArray", None)
             unicode_map = {}
 
             for gid, gn in enumerate(gorder):
                 cs = top.CharStrings[gn]
+                if is_cid_cff and fd_select is not None and fd_array is not None:
+                    try:
+                        cs.private = fd_array[fd_select[gid]].Private
+                    except Exception:
+                        pass
                 cs.decompile()
-                w = getattr(cs, "width", None)
-                metrics[gn] = (int(w) if w is not None else 500, 0)
                 if not is_cid_cff and (len(getattr(cs, "program", [])) > 1 or gn == "space"):
                     uni = toUnicode(gn)
                     if len(uni) == 1:
@@ -864,36 +1062,17 @@ def reconstruct_embedded_font(
                             unicode_map[cp] = gn
 
             if unicode_map:
-                # Ensure BMP compatibility for FontBuilder.setupCharacterMap
-                bmp = {cp: gn for cp, gn in unicode_map.items() if 0 < cp <= 0xFFFF}
-                if 0x00A0 in bmp and 0x0020 not in bmp:
-                    bmp[0x0020] = bmp[0x00A0]
-                bbox = getattr(top, "FontBBox", None) or [0, -250, 1000, 900]
-                fb = FontBuilder(1000, isTTF=False)
-                fb.font.sfntVersion = "OTTO"
-                fb.setupGlyphOrder(gorder)
-                fb.setupHorizontalMetrics(metrics)
-                fb.setupHead(
-                    unitsPerEm=1000,
-                    xMin=int(bbox[0]),
-                    yMin=int(bbox[1]),
-                    xMax=int(bbox[2]),
-                    yMax=int(bbox[3]),
+                ttf_bytes = _convert_cff_to_ttf(
+                    cff,
+                    unicode_map,
+                    clean_fam,
+                    style_name,
+                    weight,
+                    pdf_cid_widths=pdf_cid_widths,
+                    cid_to_gid=cid_to_gid,
                 )
-                fb.setupHorizontalHeader(ascent=int(bbox[3]), descent=int(bbox[1]))
-                fb.setupNameTable({"familyName": clean_fam, "styleName": style_name})
-                fb.setupCharacterMap(bmp)
-                fb.setupOS2()
-                fb.setupPost()
-                tt = fb.font
-                if any(cp > 0xFFFF for cp in unicode_map):
-                    tt["cmap"] = _build_unicode_cmap_table(unicode_map)
-                cff_tbl = newTable("CFF ")
-                cff_tbl.cff = cff
-                tt["CFF "] = cff_tbl
-                out = BytesIO()
-                tt.save(out)
-                result = (out.getvalue(), "otf")
+                if ttf_bytes:
+                    result = (ttf_bytes, "ttf")
         except Exception:
             result = None
 
