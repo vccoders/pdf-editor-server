@@ -87,6 +87,21 @@ export class EditorController {
     return res.send(buffer);
   }
 
+  @Get("font/:fileId/:fontId")
+  async getFontAsset(
+    @Param("fileId") fileId: string,
+    @Param("fontId") fontId: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, contentType } = await this.editorService.getFontAsset(
+      fileId,
+      fontId,
+    );
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    return res.send(buffer);
+  }
+
   @RateLimit(20, 60)
   @Post("upload-font")
   @UseInterceptors(

@@ -6,13 +6,16 @@ import math
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import pymupdf
 
 from font_resolver import (
     build_page_font_xref_map,
+    clean_font_family,
     normalize_key,
+    parse_font_weight,
     resolve_font,
+    resolve_text_runs,
     strip_subset_prefix,
 )
 
@@ -103,6 +106,153 @@ def inset_rect(rect: pymupdf.Rect, font_size: float) -> pymupdf.Rect:
     return r
 
 
+def _rect_overlap_ratio(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+    inter = a & b
+    if inter.is_empty:
+        return 0.0
+    area_a = max(1e-6, a.width * a.height)
+    area_b = max(1e-6, b.width * b.height)
+    return (inter.width * inter.height) / min(area_a, area_b)
+
+
+def _collect_unedited_spans(
+    page: pymupdf.Page,
+    edit_rects: list[pymupdf.Rect],
+) -> list[dict[str, Any]]:
+    """Snapshot all text spans on the page that are NOT covered by any edit rect."""
+    unedited: list[dict[str, Any]] = []
+    raw_dict = page.get_text("rawdict")
+    for block in raw_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            line_dir = [float(line["dir"][0]), float(line["dir"][1])]
+            for sp in line.get("spans", []):
+                chars = sp.get("chars", [])
+                txt = "".join(c.get("c", "") for c in chars).replace("\u00a0", " ") if chars else sp.get("text", "")
+                if not txt or not txt.strip():
+                    continue
+                sb = pymupdf.Rect(sp["bbox"])
+                if any(_rect_overlap_ratio(sb, er) > 0.35 for er in edit_rects):
+                    continue
+                unedited.append(
+                    {
+                        "text": txt,
+                        "bbox": sb,
+                        "origin": [float(sp["origin"][0]), float(sp["origin"][1])],
+                        "dir": line_dir,
+                        "size": float(sp.get("size", 12.0)),
+                        "font": sp.get("font", "Helvetica"),
+                        "color": int(sp.get("color", 0)),
+                        "alpha": int(sp.get("alpha", 255)),
+                        "flags": int(sp.get("flags", 0)),
+                    }
+                )
+    return unedited
+
+
+def _safe_redact_rect(
+    rect: pymupdf.Rect,
+    dir_vec: list[float] | tuple[float, float],
+    unedited_spans: list[dict[str, Any]],
+    font_size: float,
+) -> pymupdf.Rect:
+    """
+    Clamp a redaction rectangle strictly away from neighboring unedited spans.
+    Because MuPDF redaction deletes any glyph whose font line-box touches the redact rect,
+    clamping into the non-overlapping core prevents tight adjacent lines from being deleted.
+    """
+    r = pymupdf.Rect(rect)
+    is_horizontal = abs(float(dir_vec[0])) >= abs(float(dir_vec[1]))
+
+    if is_horizontal:
+        h_pad = min(0.35, r.width * 0.04)
+        rx0 = r.x0 + h_pad
+        rx1 = r.x1 - h_pad
+        if rx1 <= rx0:
+            rx0, rx1 = r.x0, r.x1
+
+        above_y1: float | None = None
+        below_y0: float | None = None
+        for u in unedited_spans:
+            ub = u["bbox"]
+            # Check horizontal overlap
+            if ub.x1 <= rx0 + 0.1 or ub.x0 >= rx1 - 0.1:
+                continue
+            if ub.y0 < r.y0 and ub.y1 > r.y0:
+                above_y1 = ub.y1 if above_y1 is None else max(above_y1, ub.y1)
+            elif ub.y1 > r.y1 and ub.y0 < r.y1:
+                below_y0 = ub.y0 if below_y0 is None else min(below_y0, ub.y0)
+
+        pad_v = min(0.7, max(0.25, font_size * 0.05))
+        safe_y0 = max(r.y0 + pad_v, above_y1 + 0.15) if above_y1 is not None else r.y0 + pad_v
+        safe_y1 = min(r.y1 - pad_v, below_y0 - 0.15) if below_y0 is not None else r.y1 - pad_v
+
+        if safe_y0 < safe_y1:
+            return pymupdf.Rect(rx0, safe_y0, rx1, safe_y1)
+
+        # Heavy overlap above and below: shrink to a thin strip centered away from neighbors
+        mid_y = (
+            ((above_y1 + below_y0) / 2.0)
+            if (above_y1 is not None and below_y0 is not None)
+            else ((above_y1 + r.y1) / 2.0 if above_y1 is not None else ((r.y0 + below_y0) / 2.0 if below_y0 is not None else (r.y0 + r.y1) / 2.0))
+        )
+        mid_y = max(r.y0 + 0.4, min(r.y1 - 0.4, mid_y))
+        return pymupdf.Rect(rx0, mid_y - 0.25, rx1, mid_y + 0.25)
+
+    # Vertical / rotated text: clamp along X axis
+    v_pad = min(0.35, r.height * 0.04)
+    ry0 = r.y0 + v_pad
+    ry1 = r.y1 - v_pad
+    if ry1 <= ry0:
+        ry0, ry1 = r.y0, r.y1
+
+    left_x1: float | None = None
+    right_x0: float | None = None
+    for u in unedited_spans:
+        ub = u["bbox"]
+        if ub.y1 <= ry0 + 0.1 or ub.y0 >= ry1 - 0.1:
+            continue
+        if ub.x0 < r.x0 and ub.x1 > r.x0:
+            left_x1 = ub.x1 if left_x1 is None else max(left_x1, ub.x1)
+        elif ub.x1 > r.x1 and ub.x0 < r.x1:
+            right_x0 = ub.x0 if right_x0 is None else min(right_x0, ub.x0)
+
+    pad_h = min(0.7, max(0.25, font_size * 0.05))
+    safe_x0 = max(r.x0 + pad_h, left_x1 + 0.15) if left_x1 is not None else r.x0 + pad_h
+    safe_x1 = min(r.x1 - pad_h, right_x0 - 0.15) if right_x0 is not None else r.x1 - pad_h
+    if safe_x0 < safe_x1:
+        return pymupdf.Rect(safe_x0, ry0, safe_x1, ry1)
+    mid_x = (r.x0 + r.x1) / 2.0
+    return pymupdf.Rect(mid_x - 0.25, ry0, mid_x + 0.25, ry1)
+
+
+def _restore_lost_links(
+    page: pymupdf.Page,
+    saved_links: list[dict[str, Any]],
+    deleted_rects: list[pymupdf.Rect],
+) -> None:
+    """Restore PDF hyperlinks inadvertently removed by area redaction unless explicitly deleted."""
+    if not saved_links:
+        return
+    current_links = page.get_links()
+    for lnk in saved_links:
+        lrect = pymupdf.Rect(lnk["from"])
+        if any(_rect_overlap_ratio(lrect, dr) > 0.75 for dr in deleted_rects):
+            continue
+        already_there = any(
+            _rect_overlap_ratio(lrect, pymupdf.Rect(cur["from"])) > 0.8
+            and cur.get("uri") == lnk.get("uri")
+            and cur.get("page") == lnk.get("page")
+            for cur in current_links
+        )
+        if not already_there:
+            try:
+                page.insert_link(lnk)
+            except Exception:
+                pass
+
+
 def resolve_asset_path(assets_dir: Path | None, filename: Any) -> Path:
     if assets_dir is None:
         raise ValueError("Asset directory not provided")
@@ -178,18 +328,41 @@ def insert_resolved_image(
         )
 
 
-def _parse_style_overrides(item: dict[str, Any]) -> tuple[bool | None, bool | None]:
+def _parse_style_overrides(item: dict[str, Any]) -> tuple[bool | None, bool | None, int | None]:
+    fw_val = item.get("fontWeightValue")
     fw = item.get("fontWeight")
     fs = item.get("fontStyle")
     bold_override = None
     italic_override = None
-    if isinstance(fw, str) and fw.strip():
+    weight_override: int | None = None
+
+    if isinstance(fw_val, (int, float)) and not isinstance(fw_val, bool):
+        w_int = int(fw_val)
+        if 100 <= w_int <= 950:
+            weight_override = w_int
+            bold_override = w_int >= 600
+
+    if isinstance(fw, (int, float)) and not isinstance(fw, bool):
+        w_int = int(fw)
+        if 100 <= w_int <= 950:
+            weight_override = w_int
+            bold_override = w_int >= 600
+    elif isinstance(fw, str) and fw.strip():
         w = fw.strip().lower()
-        bold_override = w in ("bold", "700", "800", "900", "600", "heavy")
+        if w.isdigit():
+            w_int = int(w)
+            weight_override = w_int
+            bold_override = w_int >= 600
+        else:
+            bold_override = w in ("bold", "700", "800", "900", "600", "heavy", "semibold", "black")
+            if weight_override is None and w != "normal":
+                weight_override = parse_font_weight(w)
+
     if isinstance(fs, str) and fs.strip():
         st = fs.strip().lower()
         italic_override = st in ("italic", "oblique")
-    return bold_override, italic_override
+
+    return bold_override, italic_override, weight_override
 
 
 def _build_doc_font_id_map(doc: pymupdf.Document) -> dict[str, str]:
@@ -241,53 +414,221 @@ ALIGN_MAP = {
 }
 
 
-def write_text_span(
-    page: pymupdf.Page,
-    ed: dict[str, Any],
-    font_obj: pymupdf.Font,
-    new_text: str,
+def _measure_runs_text(
+    text: str,
+    runs_resolver: Callable[[str], list[tuple[str, pymupdf.Font, str]]],
     fsize: float,
-    rgb: tuple[float, float, float],
-) -> None:
-    mode = ed.get("mode", "span")
+    letter_spacing: float,
+) -> float:
+    if not text:
+        return 0.0
+    runs = runs_resolver(text)
+    total = 0.0
+    char_count = 0
+    for seg_txt, seg_font, _src in runs:
+        char_count += len(seg_txt)
+        try:
+            total += seg_font.text_length(seg_txt, fontsize=fsize)
+        except Exception:
+            total += len(seg_txt) * fsize * 0.5
+    if abs(letter_spacing) > 0.01 and char_count > 1:
+        total += letter_spacing * (char_count - 1)
+    return total
+
+
+def _append_runs_at(
+    tw: pymupdf.TextWriter,
+    x: float,
+    y: float,
+    runs: list[tuple[str, pymupdf.Font, str]],
+    fsize: float,
+    letter_spacing: float,
+    extra_word_space: float = 0.0,
+) -> float:
+    """Append segmented font runs onto TextWriter at baseline (x, y) and return ending x."""
+    cur_x = x
+    if abs(letter_spacing) > 0.01 or abs(extra_word_space) > 0.01:
+        for seg_txt, seg_font, _src in runs:
+            for ch in seg_txt:
+                tw.append(pymupdf.Point(cur_x, y), ch, font=seg_font, fontsize=fsize)
+                try:
+                    adv = seg_font.text_length(ch, fontsize=fsize)
+                except Exception:
+                    adv = fsize * 0.5
+                cur_x += adv + letter_spacing + (extra_word_space if ch == " " else 0.0)
+    else:
+        for seg_txt, seg_font, _src in runs:
+            tw.append(pymupdf.Point(cur_x, y), seg_txt, font=seg_font, fontsize=fsize)
+            try:
+                cur_x += seg_font.text_length(seg_txt, fontsize=fsize)
+            except Exception:
+                cur_x += len(seg_txt) * fsize * 0.5
+    return cur_x
+
+
+def _wrap_paragraph_lines(
+    text: str,
+    max_width: float,
+    measure_fn: Callable[[str], float],
+) -> list[tuple[str, bool]]:
+    """
+    Wrap text explicitly against max_width.
+    Returns list of (line_str, is_hard_break_or_last) tuples so justify alignment
+    skips hard-terminated / final lines.
+    """
+    wrapped: list[tuple[str, bool]] = []
+    paras = text.split("\n")
+    safe_width = max(10.0, max_width)
+
+    for p_idx, para in enumerate(paras):
+        words = para.split(" ")
+        if not para:
+            wrapped.append(("", True))
+            continue
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}" if cur else w
+            if cur and measure_fn(cand) > safe_width + 0.5:
+                wrapped.append((cur, False))
+                cur = w
+            elif not cur and measure_fn(w) > safe_width + 0.5:
+                # Word itself wider than box: split by chars so nothing overflows horizontally
+                part = ""
+                for ch in w:
+                    if part and measure_fn(part + ch) > safe_width + 0.5:
+                        wrapped.append((part, False))
+                        part = ch
+                    else:
+                        part += ch
+                cur = part
+            else:
+                cur = cand
+        wrapped.append((cur, True))
+
+    return wrapped
+
+
+def _resolve_edit_origin(
+    ed: dict[str, Any],
+    page_height: float,
+    primary_font: pymupdf.Font,
+    fsize: float,
+) -> tuple[float, float]:
+    """
+    Compute exact PDF baseline origin (ox, oy) preserving originalOrigin across
+    targetBbox resizes and compensating only for deliberate box movement.
+    """
     coord_sys = ed.get("coordSystem", "top-left")
-    target_box = ed.get("targetBbox") or ed.get("originalBbox")
-
-    if mode == "paragraph" and target_box:
-        rect = validate_bbox(target_box, page.rect.height, coord_sys)
-        rect.y1 = max(rect.y1 + fsize * 3, min(page.rect.height - 10, rect.y1 + rect.height))
-        align_name = str(ed.get("align", "left")).lower()
-        align_val = ALIGN_MAP.get(align_name, pymupdf.TEXT_ALIGN_LEFT)
-        if has_complex_script(new_text):
-            css_color = color_to_hex(rgb)
-            fw = "bold" if font_obj.is_bold else "normal"
-            fs = "italic" if font_obj.is_italic else "normal"
-            safe_align = align_name if align_name in ALIGN_MAP else "left"
-            safe_html = (
-                f'<div style="font-size:{fsize}pt;color:{css_color};'
-                f'font-weight:{fw};font-style:{fs};text-align:{safe_align};line-height:1.25;">'
-                f"{html.escape(new_text)}</div>"
-            )
-            page.insert_htmlbox(rect, safe_html)
-        else:
-            tw = pymupdf.TextWriter(page.rect)
-            tw.fill_textbox(rect, new_text, font=font_obj, fontsize=fsize, align=align_val)
-            tw.write_text(page, color=rgb)
-        return
-
     origin = ed.get("originalOrigin")
-    ascender = getattr(font_obj, "ascender", 0.9) or 0.9
-    if origin and len(origin) >= 2 and not ed.get("targetBbox"):
+    orig_box_raw = ed.get("originalBbox")
+    target_box_raw = ed.get("targetBbox")
+
+    if origin and len(origin) >= 2:
         ox = finite_float(origin[0], "origin.x")
         oy = finite_float(origin[1], "origin.y")
         if coord_sys == "bottom-left":
-            oy = page.rect.height - oy
-    elif target_box:
-        bx = validate_bbox(target_box, page.rect.height, coord_sys)
-        ox = bx.x0
-        oy = bx.y0 + ascender * fsize
-    else:
-        raise ValueError("Text edit requires originalOrigin, targetBbox, or originalBbox")
+            oy = page_height - oy
+        if orig_box_raw and target_box_raw:
+            ob = validate_bbox(orig_box_raw, page_height, coord_sys)
+            tb = validate_bbox(target_box_raw, page_height, coord_sys)
+            dx = tb.x0 - ob.x0
+            dy = tb.y0 - ob.y0
+            if abs(dx) >= 0.05:
+                ox += dx
+            if abs(dy) >= 0.05:
+                oy += dy
+        return ox, oy
+
+    bx_raw = target_box_raw or orig_box_raw
+    if bx_raw:
+        bx = validate_bbox(bx_raw, page_height, coord_sys)
+        ascender = getattr(primary_font, "ascender", 0.9) or 0.9
+        return bx.x0, bx.y0 + ascender * fsize
+
+    raise ValueError("Text edit requires originalOrigin, targetBbox, or originalBbox")
+
+
+def write_text_span(
+    page: pymupdf.Page,
+    ed: dict[str, Any],
+    runs: list[tuple[str, pymupdf.Font, str]],
+    runs_resolver: Callable[[str], list[tuple[str, pymupdf.Font, str]]],
+    new_text: str,
+    fsize: float,
+    rgb: tuple[float, float, float],
+    opacity: float,
+) -> tuple[float, float, float]:
+    """
+    Draw replacement text onto page and return (ox, oy, end_x) for optional inline reflow.
+    """
+    mode = ed.get("mode", "span")
+    coord_sys = ed.get("coordSystem", "top-left")
+    target_box = ed.get("targetBbox") or ed.get("originalBbox")
+    primary_font = runs[0][1]
+    letter_spacing = finite_float(ed.get("letterSpacing", 0.0), "letterSpacing", -20.0, 100.0)
+
+    if mode == "paragraph" and target_box:
+        rect = validate_bbox(target_box, page.rect.height, coord_sys)
+        line_height = finite_float(ed.get("lineHeight", 1.2), "lineHeight", 0.7, 4.0)
+        align_name = str(ed.get("textAlign") or ed.get("align") or "left").lower()
+        if align_name not in ALIGN_MAP:
+            align_name = "left"
+
+        wrapped = _wrap_paragraph_lines(
+            new_text,
+            rect.width,
+            lambda s: _measure_runs_text(s, runs_resolver, fsize, letter_spacing),
+        )
+        line_step = fsize * line_height
+        needed_height = max(1, len(wrapped)) * line_step
+        if needed_height > rect.height:
+            rect.y1 = min(page.rect.height - 2, rect.y0 + needed_height + fsize * 0.35)
+
+        if has_complex_script(new_text):
+            css_color = color_to_hex(rgb)
+            fw = "bold" if primary_font.is_bold else "normal"
+            fs = "italic" if primary_font.is_italic else "normal"
+            fam_hint = clean_font_family(str(ed.get("fontName") or ed.get("fontFamily") or "sans-serif"))
+            safe_html = (
+                f'<div style="font-family:\'{html.escape(fam_hint)}\',sans-serif;'
+                f'font-size:{fsize}pt;color:{css_color};opacity:{opacity};'
+                f'font-weight:{fw};font-style:{fs};text-align:{align_name};line-height:{line_height};">'
+                f"{html.escape(new_text).replace(chr(10), '<br/>')}</div>"
+            )
+            page.insert_htmlbox(rect, safe_html)
+            return rect.x0, rect.y0 + fsize, rect.x1
+
+        ascender = getattr(primary_font, "ascender", 0.9) or 0.9
+        start_y = rect.y0 + ascender * fsize
+        if ed.get("originalOrigin") and len(ed["originalOrigin"]) >= 2:
+            _ox, oy0 = _resolve_edit_origin(ed, page.rect.height, primary_font, fsize)
+            start_y = oy0
+
+        tw = pymupdf.TextWriter(page.rect)
+        max_end_x = rect.x0
+        for idx, (line_str, is_hard_end) in enumerate(wrapped):
+            if not line_str:
+                continue
+            ly = start_y + idx * line_step
+            line_runs = runs_resolver(line_str)
+            line_w = _measure_runs_text(line_str, runs_resolver, fsize, letter_spacing)
+            lx = rect.x0
+            extra_ws = 0.0
+            if align_name == "center":
+                lx = rect.x0 + max(0.0, (rect.width - line_w) / 2.0)
+            elif align_name == "right":
+                lx = rect.x0 + max(0.0, rect.width - line_w)
+            elif align_name == "justify" and not is_hard_end:
+                spaces = line_str.count(" ")
+                if spaces > 0 and line_w < rect.width:
+                    extra_ws = (rect.width - line_w) / spaces
+            end_x = _append_runs_at(tw, lx, ly, line_runs, fsize, letter_spacing, extra_ws)
+            max_end_x = max(max_end_x, end_x)
+
+        tw.write_text(page, color=rgb, opacity=opacity)
+        return rect.x0, start_y, max_end_x
+
+    ox, oy = _resolve_edit_origin(ed, page.rect.height, primary_font, fsize)
 
     if ed.get("rotation") is not None:
         rot_deg = finite_float(ed["rotation"], "rotation", -360.0, 360.0)
@@ -298,31 +639,36 @@ def write_text_span(
         cos_a = finite_float(line_dir[0], "dir.x", -1.0, 1.0)
         sin_a = finite_float(line_dir[1], "dir.y", -1.0, 1.0)
 
-    letter_spacing = finite_float(ed.get("letterSpacing", 0.0), "letterSpacing", -20.0, 100.0)
+    scale_x = finite_float(ed.get("scaleX", 1.0), "scaleX", 0.2, 4.0)
     pt = pymupdf.Point(ox, oy)
     tw = pymupdf.TextWriter(page.rect)
+    line_height_mult = finite_float(ed.get("lineHeight", 1.2), "lineHeight", 0.7, 4.0)
     lines = new_text.split("\n")
-    line_step = fsize * 1.2
+    line_step = fsize * line_height_mult
 
+    end_x = ox
     for idx, line_txt in enumerate(lines):
+        if not line_txt:
+            continue
         line_y = oy + idx * line_step
-        if abs(letter_spacing) > 0.01:
-            cur_x = ox
-            for ch in line_txt:
-                tw.append(pymupdf.Point(cur_x, line_y), ch, font=font_obj, fontsize=fsize)
-                try:
-                    adv = font_obj.text_length(ch, fontsize=fsize)
-                except Exception:
-                    adv = fsize * 0.5
-                cur_x += adv + letter_spacing
-        else:
-            tw.append(pymupdf.Point(ox, line_y), line_txt, font=font_obj, fontsize=fsize)
+        line_runs = runs if len(lines) == 1 else runs_resolver(line_txt)
+        ex = _append_runs_at(tw, ox, line_y, line_runs, fsize, letter_spacing)
+        if idx == 0:
+            end_x = ex
 
-    if abs(sin_a) > 1e-3 or cos_a < 0.999:
-        morph = (pt, pymupdf.Matrix(cos_a, sin_a, -sin_a, cos_a, 0, 0))
-        tw.write_text(page, color=rgb, morph=morph)
+    needs_morph = abs(sin_a) > 1e-3 or cos_a < 0.999 or abs(scale_x - 1.0) > 1e-3
+    if needs_morph:
+        # Screen-space direction (cos_a, sin_a) maps to PDF bottom-up rotation matrix (cos, -sin, sin, cos)
+        rot_mat = pymupdf.Matrix(cos_a, -sin_a, sin_a, cos_a, 0, 0)
+        if abs(scale_x - 1.0) > 1e-3:
+            mat = pymupdf.Matrix(scale_x, 0, 0, 1, 0, 0) * rot_mat
+        else:
+            mat = rot_mat
+        tw.write_text(page, color=rgb, opacity=opacity, morph=(pt, mat))
     else:
-        tw.write_text(page, color=rgb)
+        tw.write_text(page, color=rgb, opacity=opacity)
+
+    return ox, oy, ox + (end_x - ox) * scale_x
 
 
 def apply_edits(
@@ -377,7 +723,22 @@ def apply_edits(
                 else:
                     text_edits.append(ed)
 
-            # Pass 1: Resolve fonts & surgically remove original text glyphs
+            # Snapshot links and unedited spans BEFORE redaction so tight neighbor lines & links stay safe
+            saved_links = page.get_links()
+            deleted_rects: list[pymupdf.Rect] = []
+            all_edit_rects: list[pymupdf.Rect] = []
+            for ed in text_edits:
+                coord_sys = ed.get("coordSystem", "top-left")
+                if ed.get("originalLines"):
+                    for lb in ed["originalLines"]:
+                        all_edit_rects.append(validate_bbox(lb, page.rect.height, coord_sys))
+                elif ed.get("originalBbox"):
+                    all_edit_rects.append(validate_bbox(ed["originalBbox"], page.rect.height, coord_sys))
+
+            unedited_spans = _collect_unedited_spans(page, all_edit_rects) if text_edits else []
+            reflow_shifts: list[dict[str, Any]] = []
+
+            # Pass 1: Resolve fonts (per-glyph runs) & safely remove original text glyphs
             resolved_texts = []
             if text_edits:
                 for ed in text_edits:
@@ -393,45 +754,133 @@ def apply_edits(
                         or "Helvetica"
                     )
                     flags = int(ed.get("flags", 0))
-                    bold_ov, italic_ov = _parse_style_overrides(ed)
+                    bold_ov, italic_ov, weight_ov = _parse_style_overrides(ed)
                     custom_font_path, mapped_name = _resolve_custom_font_and_mapping(
                         ed, font_mappings, custom_font_files, assets_dir
                     )
-                    font_obj, source = (
-                        resolve_font(
+
+                    def _make_runs_resolver(
+                        _fn: str = font_name,
+                        _fl: int = flags,
+                        _cfp: Path | None = custom_font_path,
+                        _mn: str | None = mapped_name,
+                        _bo: bool | None = bold_ov,
+                        _io: bool | None = italic_ov,
+                        _wo: int | None = weight_ov,
+                    ) -> Callable[[str], list[tuple[str, pymupdf.Font, str]]]:
+                        return lambda s: resolve_text_runs(
                             doc,
                             xref_map,
-                            font_name,
-                            new_text,
-                            flags,
-                            custom_font_path=custom_font_path,
-                            mapped_font_name=mapped_name,
-                            bold_override=bold_ov,
-                            italic_override=italic_ov,
+                            _fn,
+                            s,
+                            _fl,
+                            custom_font_path=_cfp,
+                            mapped_font_name=_mn,
+                            bold_override=_bo,
+                            italic_override=_io,
+                            weight_override=_wo,
                         )
-                        if new_text
-                        else (None, "deleted")
-                    )
-                    resolved_texts.append((ed, font_obj, source, new_text, fsize))
 
+                    runs_resolver = _make_runs_resolver()
+                    runs = runs_resolver(new_text) if new_text else []
+                    font_source = runs[0][2] if runs else "deleted"
+                    resolved_texts.append((ed, runs, runs_resolver, font_source, new_text, fsize))
+
+                    # Check if expanding single-line text collides with an inline sibling span on the same baseline
                     coord_sys = ed.get("coordSystem", "top-left")
+                    if (
+                        new_text
+                        and ed.get("mode", "span") != "paragraph"
+                        and "\n" not in new_text
+                        and ed.get("originalBbox")
+                        and abs(float(ed.get("dir", [1.0, 0.0])[0])) > 0.9
+                    ):
+                        ob = validate_bbox(ed["originalBbox"], page.rect.height, coord_sys)
+                        ls = finite_float(ed.get("letterSpacing", 0.0), "letterSpacing", -20.0, 100.0)
+                        sx = finite_float(ed.get("scaleX", 1.0), "scaleX", 0.2, 4.0)
+                        ox_est = (
+                            finite_float(ed["originalOrigin"][0], "origin.x")
+                            if ed.get("originalOrigin")
+                            else ob.x0
+                        )
+                        oy_est = (
+                            (
+                                page.rect.height - finite_float(ed["originalOrigin"][1], "origin.y")
+                                if coord_sys == "bottom-left"
+                                else finite_float(ed["originalOrigin"][1], "origin.y")
+                            )
+                            if ed.get("originalOrigin")
+                            else ob.y1
+                        )
+                        new_w = _measure_runs_text(new_text, runs_resolver, fsize, ls) * sx
+                        new_x1 = ox_est + new_w
+
+                        inline_sibs = sorted(
+                            [
+                                u
+                                for u in unedited_spans
+                                if u["dir"][0] > 0.9
+                                and abs(u["origin"][1] - oy_est) <= max(2.0, fsize * 0.2)
+                                and u["bbox"].x0 >= ob.x1 - 1.5
+                            ],
+                            key=lambda u: u["bbox"].x0,
+                        )
+                        if inline_sibs:
+                            first_gap = inline_sibs[0]["bbox"].x0 - ob.x1
+                            if -1.5 <= first_gap <= fsize * 1.5 and new_x1 > inline_sibs[0]["bbox"].x0 - 0.5:
+                                shift = (new_x1 + max(2.0, first_gap)) - inline_sibs[0]["bbox"].x0
+                                prev_end = inline_sibs[0]["bbox"].x1
+                                for sib in inline_sibs:
+                                    gap_to_prev = sib["bbox"].x0 - prev_end
+                                    if sib is not inline_sibs[0] and gap_to_prev > fsize * 1.5:
+                                        break
+                                    reflow_shifts.append({"span": sib, "shift_x": shift})
+                                    prev_end = sib["bbox"].x1
+
+                    line_dir = ed.get("dir", [1.0, 0.0])
                     lines = ed.get("originalLines")
                     if lines:
                         for lb in lines:
                             r = validate_bbox(lb, page.rect.height, coord_sys)
-                            page.add_redact_annot(inset_rect(r, fsize), fill=False, cross_out=False)
+                            if not new_text.strip():
+                                deleted_rects.append(r)
+                            page.add_redact_annot(
+                                _safe_redact_rect(r, line_dir, unedited_spans, fsize),
+                                fill=False,
+                                cross_out=False,
+                            )
                     elif ed.get("originalBbox"):
                         r = validate_bbox(ed["originalBbox"], page.rect.height, coord_sys)
-                        page.add_redact_annot(inset_rect(r, fsize), fill=False, cross_out=False)
+                        if not new_text.strip():
+                            deleted_rects.append(r)
+                        page.add_redact_annot(
+                            _safe_redact_rect(r, line_dir, unedited_spans, fsize),
+                            fill=False,
+                            cross_out=False,
+                        )
+
+                # Also redact inline siblings that need shifting
+                if reflow_shifts:
+                    moved_ids = {id(rs["span"]) for rs in reflow_shifts}
+                    remaining_unedited = [u for u in unedited_spans if id(u) not in moved_ids]
+                    for rs in reflow_shifts:
+                        sib = rs["span"]
+                        page.add_redact_annot(
+                            _safe_redact_rect(sib["bbox"], sib["dir"], remaining_unedited, sib["size"]),
+                            fill=False,
+                            cross_out=False,
+                        )
 
                 page.apply_redactions(
                     images=pymupdf.PDF_REDACT_IMAGE_NONE,
                     graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                     text=pymupdf.PDF_REDACT_TEXT_REMOVE,
                 )
+                _restore_lost_links(page, saved_links, deleted_rects)
 
             # Pass 2: Surgically remove targeted existing images (leaving text & lines untouched)
             if image_edits:
+                img_saved_links = page.get_links()
                 for ed in image_edits:
                     coord_sys = ed.get("coordSystem", "top-left")
                     if ed.get("originalBbox"):
@@ -443,17 +892,42 @@ def apply_edits(
                     graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                     text=pymupdf.PDF_REDACT_TEXT_NONE,
                 )
+                _restore_lost_links(page, img_saved_links, [])
 
-            # Pass 3: Write replacement text
-            for ed, font_obj, font_source, new_text, fsize in resolved_texts:
+            # Pass 3: Write replacement text (+ reflowed inline siblings)
+            for ed, runs, runs_resolver, font_source, new_text, fsize in resolved_texts:
                 if not new_text:
                     audit.append({"page": page_idx, "action": "deleted", "fontSource": font_source})
                     continue
                 rgb = parse_color(ed.get("color", [0.0, 0.0, 0.0]))
-                write_text_span(page, ed, font_obj, new_text, fsize, rgb)
+                opacity = finite_float(ed.get("opacity", 1.0), "opacity", 0.0, 1.0)
+                write_text_span(page, ed, runs, runs_resolver, new_text, fsize, rgb, opacity)
                 audit.append({"page": page_idx, "action": "replaced", "fontSource": font_source})
 
-            # Pass 4: Insert replacement images (supports assets_dir files and inline data:image base64)
+            for rs in reflow_shifts:
+                sib = rs["span"]
+                shift_x = rs["shift_x"]
+                sib_runs = resolve_text_runs(
+                    doc,
+                    xref_map,
+                    sib["font"],
+                    sib["text"],
+                    sib["flags"],
+                )
+                tw_sib = pymupdf.TextWriter(page.rect)
+                _append_runs_at(
+                    tw_sib,
+                    sib["origin"][0] + shift_x,
+                    sib["origin"][1],
+                    sib_runs,
+                    sib["size"],
+                    0.0,
+                )
+                sib_rgb = pymupdf.sRGB_to_pdf(sib["color"])
+                sib_op = max(0.0, min(1.0, sib["alpha"] / 255.0))
+                tw_sib.write_text(page, color=sib_rgb, opacity=sib_op)
+
+            # Pass 4: Insert replacement images
             for ed in image_edits:
                 mode = ed.get("mode")
                 has_img = bool(ed.get("imageFile") or ed.get("imageSrc") or ed.get("imageData"))
@@ -499,8 +973,9 @@ def apply_edits(
                     if len(txt) > MAX_TEXT_LEN:
                         raise ValueError("Overlay text exceeds max allowed length")
                     rgb = parse_color(ann.get("color", "#000000"))
+                    opacity = finite_float(ann.get("opacity", 1.0), "opacity", 0.0, 1.0)
                     fsize = finite_float(ann.get("fontSize", 12.0), "fontSize", 1.0, 500.0)
-                    bold_ov, italic_ov = _parse_style_overrides(ann)
+                    bold_ov, italic_ov, weight_ov = _parse_style_overrides(ann)
                     font_id = ann.get("fontId")
                     font_name = str(
                         ann.get("fontFamily")
@@ -511,7 +986,7 @@ def apply_edits(
                     custom_font_path, mapped_name = _resolve_custom_font_and_mapping(
                         ann, font_mappings, custom_font_files, assets_dir
                     )
-                    font_obj, _src = resolve_font(
+                    runs = resolve_text_runs(
                         doc,
                         xref_map,
                         font_name,
@@ -521,23 +996,43 @@ def apply_edits(
                         mapped_font_name=mapped_name,
                         bold_override=bold_ov,
                         italic_override=italic_ov,
+                        weight_override=weight_ov,
                     )
+                    primary_f = runs[0][1]
                     tw = pymupdf.TextWriter(page.rect)
                     has_box_h = ann.get("h") is not None and finite_float(ann.get("h", 0), "h", 0.0) > 0.5
                     if ann.get("coordSystem") == "bottom-left" and has_box_h:
                         r = xywh_to_rect(ann, page.rect.height)
-                        if "\n" in txt or (r.width > fsize * 2 and font_obj.text_length(txt, fontsize=fsize) > r.width):
-                            tw.fill_textbox(r, txt, font=font_obj, fontsize=fsize)
+                        if "\n" in txt or (r.width > fsize * 2 and primary_f.text_length(txt, fontsize=fsize) > r.width):
+                            wrapped = _wrap_paragraph_lines(
+                                txt,
+                                r.width,
+                                lambda s: _measure_runs_text(s, lambda seg: resolve_text_runs(
+                                    doc, xref_map, font_name, seg, int(ann.get("flags", 0)),
+                                    custom_font_path=custom_font_path, mapped_font_name=mapped_name,
+                                    bold_override=bold_ov, italic_override=italic_ov, weight_override=weight_ov
+                                ), fsize, 0.0),
+                            )
+                            asc = getattr(primary_f, "ascender", 0.9) or 0.9
+                            for li, (ltxt, _hard) in enumerate(wrapped):
+                                if not ltxt:
+                                    continue
+                                lruns = resolve_text_runs(
+                                    doc, xref_map, font_name, ltxt, int(ann.get("flags", 0)),
+                                    custom_font_path=custom_font_path, mapped_font_name=mapped_name,
+                                    bold_override=bold_ov, italic_override=italic_ov, weight_override=weight_ov,
+                                )
+                                _append_runs_at(tw, r.x0, r.y0 + asc * fsize + li * fsize * 1.2, lruns, fsize, 0.0)
                         else:
-                            asc = getattr(font_obj, "ascender", 0.9) or 0.9
-                            tw.append(pymupdf.Point(r.x0, r.y0 + asc * fsize), txt, font=font_obj, fontsize=fsize)
+                            asc = getattr(primary_f, "ascender", 0.9) or 0.9
+                            _append_runs_at(tw, r.x0, r.y0 + asc * fsize, runs, fsize, 0.0)
                     else:
                         x = finite_float(ann["x"], "x")
                         y = finite_float(ann["y"], "y")
                         if ann.get("coordSystem") == "bottom-left":
                             y = page.rect.height - y
-                        tw.append(pymupdf.Point(x, y), txt, font=font_obj, fontsize=fsize)
-                    tw.write_text(page, color=rgb)
+                        _append_runs_at(tw, x, y, runs, fsize, 0.0)
+                    tw.write_text(page, color=rgb, opacity=opacity)
 
                 elif atype in ("image", "signature") and (
                     ann.get("imageFile") or ann.get("imageData") or ann.get("imageSrc")

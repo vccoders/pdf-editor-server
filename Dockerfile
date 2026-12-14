@@ -9,7 +9,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     fonts-crosextra-carlito \
     fonts-crosextra-caladea \
+    fonts-dejavu-core \
     fonts-noto-core \
+    fonts-roboto \
+    fonts-open-sans \
+    fonts-lato \
+    fonts-inter \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -20,10 +20,7 @@ export interface EmbeddedImageExtractor {
 }
 
 export interface StructureExtractor {
-  extractStructure(
-    pdfBuffer: Buffer | Uint8Array,
-    page?: number,
-  ): Promise<any>;
+  extractStructure(pdfBuffer: Buffer | Uint8Array, page?: number): Promise<any>;
 }
 
 export interface AnnotationRecordLike {
@@ -65,13 +62,17 @@ function needsOriginalLookup(modifications: any[]): boolean {
       !isImageModification(m) &&
       typeof m.originalId === "string" &&
       m.originalId.length > 0 &&
-      (
-        !m.fontId ||
+      (!m.fontId ||
         !m.fontName ||
         m.color === undefined ||
         m.color === null ||
-        m.fontSize === undefined
-      ),
+        m.fontSize === undefined ||
+        m.origin === undefined ||
+        m.opacity === undefined ||
+        (m.mode === "paragraph" &&
+          (m.lineHeight === undefined ||
+            m.textAlign === undefined ||
+            !m.lines))),
   );
 }
 
@@ -512,6 +513,11 @@ export async function buildDirectExportPayload(params: {
     // `orig` is only populated when originalId is present and was found in the
     // extracted structure — explicit values in `mod` always take precedence.
     const orig = mod.originalId ? elementMap.get(mod.originalId) : undefined;
+    const rawLines = mod.lines ?? orig?.lines;
+    const firstLineOrigin =
+      Array.isArray(orig?.lines) && orig.lines.length > 0
+        ? orig.lines[0]?.origin
+        : undefined;
 
     edits.push({
       page,
@@ -520,16 +526,29 @@ export async function buildDirectExportPayload(params: {
       originalBbox: origBbox,
       targetBbox: targetBbox || origBbox,
       newText: mod.newText !== undefined ? String(mod.newText) : "",
-      fontId:        mod.fontId        ?? orig?.fontId,
-      fontName:      mod.fontName      ?? orig?.fontFamily ?? orig?.fontName,
-      fontWeight:    mod.fontWeight    ?? orig?.fontWeight,
-      fontStyle:     mod.fontStyle     ?? orig?.fontStyle,
-      fontSize:      mod.fontSize      ?? orig?.fontSize   ?? 12,
-      color:         mod.color         ?? orig?.color       ?? "#000000",
-      flags:         mod.flags         ?? orig?.flags,
-      letterSpacing: mod.letterSpacing ?? 0,
-      rotation:      mod.rotation,
-      coordSystem:   "top-left",
+      fontId: mod.fontId ?? orig?.fontId,
+      fontName:
+        mod.fontName ?? mod.fontFamily ?? orig?.fontName ?? orig?.fontFamily,
+      fontWeight: mod.fontWeight ?? orig?.fontWeight,
+      fontWeightValue: mod.fontWeightValue ?? orig?.fontWeightValue,
+      fontStyle: mod.fontStyle ?? orig?.fontStyle,
+      fontSize: mod.fontSize ?? orig?.fontSize ?? 12,
+      color: mod.color ?? orig?.color ?? "#000000",
+      opacity: mod.opacity ?? orig?.opacity ?? 1.0,
+      flags: mod.flags ?? orig?.flags ?? 0,
+      letterSpacing: mod.letterSpacing ?? orig?.letterSpacing ?? 0,
+      lineHeight: mod.lineHeight ?? orig?.lineHeight,
+      textAlign: mod.textAlign ?? mod.align ?? orig?.textAlign,
+      scaleX: mod.scaleX,
+      rotation: mod.rotation ?? orig?.rotation,
+      dir: mod.dir ?? orig?.dir,
+      originalOrigin: mod.origin ?? orig?.origin ?? firstLineOrigin,
+      originalLines: Array.isArray(rawLines)
+        ? rawLines.map((l: any) =>
+            buildBboxFromTopLeft(l.left, l.top, l.width, l.height),
+          )
+        : undefined,
+      coordSystem: "top-left",
     });
   }
 

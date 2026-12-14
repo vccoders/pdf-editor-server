@@ -363,10 +363,22 @@ doc.save(sys.argv[1], garbage=4, deflate=True)
       .expect(200);
     expect(structRes.body.metadata).toEqual({ number_of_pages: 1 });
     expect(Array.isArray(structRes.body.fonts)).toBe(true);
+    expect(structRes.body.fonts[0].url).toBe(
+      `/editor/font/${fileId}/${structRes.body.fonts[0].id}`,
+    );
     expect(structRes.body.pages[0].pageNumber).toBe(1);
     const textEl = structRes.body.pages[0].textElements[0];
     expect(textEl.text).toContain("Client Contract");
     expect(textEl.fontId).toBeTruthy();
+
+    const fontRes = await request(server)
+      .get(structRes.body.fonts[0].url)
+      .expect(200);
+    expect(["font/ttf", "font/otf"]).toContain(fontRes.headers["content-type"]);
+    expect(Buffer.from(fontRes.body).length).toBeGreaterThan(200);
+    await request(server)
+      .get(`/editor/font/${fileId}/invalid!font`)
+      .expect(400);
 
     const imgEl = structRes.body.pages[0].imageElements[0];
     expect(imgEl.src).toMatch(/^(xref_\d+|page1_img0)\.(png|jpg)$/);

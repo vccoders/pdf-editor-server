@@ -12,6 +12,7 @@ import * as path from "path";
 import { v4 as uuidv4 } from "uuid";
 import {
   isSafeAssetFilename,
+  isSafeFontId,
   MAX_PDF_BYTES_DEFAULT,
   validatePdfBytes,
 } from "../common/file-validation";
@@ -323,6 +324,52 @@ export class EngineService {
         }
         throw new InternalServerErrorException(
           `Image extraction failed: ${err.message}`,
+        );
+      } finally {
+        await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+  }
+
+  async extractEmbeddedFont(
+    pdfBuffer: Buffer | Uint8Array,
+    fontId: string,
+  ): Promise<{ buffer: Buffer; contentType: string; ext: string }> {
+    this.validatePdfBuffer(pdfBuffer);
+    if (!isSafeFontId(fontId)) {
+      throw new BadRequestException("Invalid font identifier");
+    }
+
+    return this.runExclusive(async () => {
+      const jobDir = path.join(this.tmpDir, `job_font_${uuidv4()}`);
+      await fs.mkdir(jobDir, { recursive: true });
+      const tmpPdf = path.join(jobDir, "input.pdf");
+      const outFont = path.join(jobDir, "extracted.font");
+      try {
+        await fs.writeFile(tmpPdf, pdfBuffer);
+        const out = await this.execPython("extract_spans.py", [
+          tmpPdf,
+          "--extract-font",
+          fontId,
+          outFont,
+        ]);
+        const meta = JSON.parse(out);
+        const buffer = await fs.readFile(outFont);
+        return {
+          buffer,
+          contentType: meta.contentType || "font/ttf",
+          ext: meta.ext || "ttf",
+        };
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+        if (err.message?.includes("Font not found")) {
+          throw new NotFoundException(`Embedded font not found: ${fontId}`);
+        }
+        if (err.message?.includes("ValueError")) {
+          throw new BadRequestException(err.message);
+        }
+        throw new InternalServerErrorException(
+          `Font extraction failed: ${err.message}`,
         );
       } finally {
         await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});

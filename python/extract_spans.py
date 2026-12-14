@@ -9,9 +9,13 @@ import pymupdf
 from font_resolver import (
     build_page_font_xref_map,
     clean_font_family,
+    extract_font_bytes_for_web,
     is_standard_pdf_font,
     normalize_key,
+    parse_font_weight,
     parse_style_flags,
+    reconstruct_embedded_font,
+    resolve_font,
     strip_subset_prefix,
 )
 
@@ -20,8 +24,38 @@ def srgb_int_to_hex(color_int: int) -> str:
     return f"#{(color_int & 0xFFFFFF):06x}"
 
 
+def _estimate_letter_spacing(
+    chars: list[dict[str, Any]],
+    line_dir: list[float],
+    fobj: pymupdf.Font | None,
+    fsize: float,
+) -> float:
+    """Estimate extra inter-character spacing (tracking / Tc) in PDF points."""
+    if fobj is None or len(chars) < 3 or fsize <= 0 or line_dir[0] <= 0.9:
+        return 0.0
+    try:
+        x_start = float(chars[0]["origin"][0])
+        x_end = float(chars[-1]["origin"][0])
+        observed = x_end - x_start
+        if observed <= 0:
+            return 0.0
+        natural = 0.0
+        for c in chars[:-1]:
+            ch = c.get("c", "")
+            if ch:
+                natural += fobj.text_length(ch, fontsize=fsize)
+        if natural <= 0:
+            return 0.0
+        per_char = (observed - natural) / (len(chars) - 1)
+        if abs(per_char) < 0.15 or abs(per_char) > fsize * 0.8:
+            return 0.0
+        return round(per_char, 3)
+    except Exception:
+        return 0.0
+
+
 def merge_line_spans(spans: list[dict[str, Any]], line_dir: list[float]) -> list[dict[str, Any]]:
-    """Merge fragmented kerning spans on the same line sharing font/size/color."""
+    """Merge fragmented kerning spans on the same line sharing font/size/color/opacity."""
     if not spans:
         return []
 
@@ -34,6 +68,7 @@ def merge_line_spans(spans: list[dict[str, Any]], line_dir: list[float]) -> list
             and abs(cur["size"] - nxt["size"]) < 0.15
             and cur["colorInt"] == nxt["colorInt"]
             and cur["flags"] == nxt["flags"]
+            and abs(cur.get("opacity", 1.0) - nxt.get("opacity", 1.0)) < 0.05
         )
         if line_dir[0] > 0.9:
             gap = nxt["bbox"][0] - cur["bbox"][2]
@@ -65,6 +100,46 @@ def merge_line_spans(spans: list[dict[str, Any]], line_dir: list[float]) -> list
     return merged
 
 
+def _detect_paragraph_alignment(line_spans: list[dict[str, Any]]) -> str:
+    if len(line_spans) < 2:
+        return "left"
+    lefts = [sp["bbox"][0] for sp in line_spans]
+    rights = [sp["bbox"][2] for sp in line_spans]
+    centers = [(sp["bbox"][0] + sp["bbox"][2]) / 2.0 for sp in line_spans]
+
+    left_spread = max(lefts) - min(lefts)
+    right_spread = max(rights) - min(rights)
+    center_spread = max(centers) - min(centers)
+
+    # Multi-line paragraphs where all non-final lines align on both left & right edges
+    if len(line_spans) >= 3:
+        body_rights = rights[:-1]
+        if left_spread <= 6.0 and (max(body_rights) - min(body_rights)) <= 6.0 and (max(rights) - min(lefts)) > 80:
+            return "justify"
+    if center_spread <= 5.0 and left_spread > 6.0:
+        return "center"
+    if right_spread <= 5.0 and left_spread > 6.0:
+        return "right"
+    return "left"
+
+
+def _compute_paragraph_line_height(line_spans: list[dict[str, Any]], font_size: float) -> float:
+    if len(line_spans) < 2 or font_size <= 0:
+        return 1.2
+    deltas = []
+    for i in range(len(line_spans) - 1):
+        y0 = line_spans[i]["origin"][1] if line_spans[i].get("origin") else line_spans[i]["bbox"][3]
+        y1 = line_spans[i + 1]["origin"][1] if line_spans[i + 1].get("origin") else line_spans[i + 1]["bbox"][3]
+        dy = y1 - y0
+        if 0.5 * font_size <= dy <= 3.5 * font_size:
+            deltas.append(dy / font_size)
+    if not deltas:
+        return 1.2
+    deltas.sort()
+    mid = deltas[len(deltas) // 2]
+    return round(max(0.85, min(3.0, mid)), 3)
+
+
 def cluster_paragraphs(spans: list[dict[str, Any]], page_idx: int) -> list[dict[str, Any]]:
     """Group consecutive horizontal spans with matching style into editable paragraphs."""
     horizontal = [s for s in spans if s["dir"][0] > 0.9 and s["text"].strip()]
@@ -73,32 +148,47 @@ def cluster_paragraphs(spans: list[dict[str, Any]], page_idx: int) -> list[dict[
 
     horizontal.sort(key=lambda s: (round(s["bbox"][1], 1), s["bbox"][0]))
     paragraphs: list[dict[str, Any]] = []
-    cur: dict[str, Any] = {
-        "spans": [horizontal[0]],
-        "bbox": list(horizontal[0]["bbox"]),
-        "font": horizontal[0]["font"],
-        "baseFont": horizontal[0]["baseFont"],
-        "fontId": horizontal[0]["fontId"],
-        "isSubset": horizontal[0]["isSubset"],
-        "size": horizontal[0]["size"],
-        "colorHex": horizontal[0]["colorHex"],
-        "rgb": horizontal[0]["rgb"],
-        "flags": horizontal[0]["flags"],
-        "bold": horizontal[0]["bold"],
-        "italic": horizontal[0]["italic"],
-        "rotation": horizontal[0]["rotation"],
-    }
+
+    def _new_para(first: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "spans": [first],
+            "bbox": list(first["bbox"]),
+            "font": first["font"],
+            "baseFont": first["baseFont"],
+            "cleanFamily": first["cleanFamily"],
+            "fontId": first["fontId"],
+            "isSubset": first["isSubset"],
+            "size": first["size"],
+            "colorHex": first["colorHex"],
+            "rgb": first["rgb"],
+            "opacity": first.get("opacity", 1.0),
+            "flags": first["flags"],
+            "bold": first["bold"],
+            "italic": first["italic"],
+            "weight": first["weight"],
+            "letterSpacing": first.get("letterSpacing", 0.0),
+            "rotation": first["rotation"],
+        }
+
+    cur = _new_para(horizontal[0])
 
     for s in horizontal[1:]:
         last = cur["spans"][-1]
         v_gap = s["bbox"][1] - last["bbox"][3]
+        cur_center = (cur["bbox"][0] + cur["bbox"][2]) / 2.0
+        s_center = (s["bbox"][0] + s["bbox"][2]) / 2.0
         h_offset = abs(s["bbox"][0] - cur["bbox"][0])
+        c_offset = abs(s_center - cur_center)
+        r_offset = abs(s["bbox"][2] - last["bbox"][2])
+        aligned = (h_offset <= 24.0) or (c_offset <= 12.0) or (r_offset <= 12.0)
+
         same_style = (
             cur["font"] == s["font"]
             and abs(cur["size"] - s["size"]) < 0.25
             and cur["colorHex"] == s["colorHex"]
+            and abs(cur.get("opacity", 1.0) - s.get("opacity", 1.0)) < 0.05
         )
-        if same_style and -s["size"] * 0.3 <= v_gap <= s["size"] * 1.4 and h_offset <= 24.0:
+        if same_style and -s["size"] * 0.35 <= v_gap <= s["size"] * 1.45 and aligned:
             cur["spans"].append(s)
             cur["bbox"] = [
                 min(cur["bbox"][0], s["bbox"][0]),
@@ -108,27 +198,15 @@ def cluster_paragraphs(spans: list[dict[str, Any]], page_idx: int) -> list[dict[
             ]
         else:
             paragraphs.append(cur)
-            cur = {
-                "spans": [s],
-                "bbox": list(s["bbox"]),
-                "font": s["font"],
-                "baseFont": s["baseFont"],
-                "fontId": s["fontId"],
-                "isSubset": s["isSubset"],
-                "size": s["size"],
-                "colorHex": s["colorHex"],
-                "rgb": s["rgb"],
-                "flags": s["flags"],
-                "bold": s["bold"],
-                "italic": s["italic"],
-                "rotation": s["rotation"],
-            }
+            cur = _new_para(s)
     paragraphs.append(cur)
 
     result = []
     for idx, p in enumerate(paragraphs):
         if len(p["spans"]) < 2:
             continue
+        lh = _compute_paragraph_line_height(p["spans"], p["size"])
+        align = _detect_paragraph_alignment(p["spans"])
         result.append(
             {
                 "id": f"p-{page_idx}-{idx}",
@@ -138,14 +216,20 @@ def cluster_paragraphs(spans: list[dict[str, Any]], page_idx: int) -> list[dict[
                 "_lineSpans": p["spans"],
                 "font": p["font"],
                 "baseFont": p["baseFont"],
+                "cleanFamily": p["cleanFamily"],
                 "fontId": p["fontId"],
                 "isSubset": p["isSubset"],
                 "size": p["size"],
                 "colorHex": p["colorHex"],
                 "rgb": p["rgb"],
+                "opacity": p["opacity"],
                 "flags": p["flags"],
                 "bold": p["bold"],
                 "italic": p["italic"],
+                "weight": p["weight"],
+                "letterSpacing": p["letterSpacing"],
+                "lineHeight": lh,
+                "textAlign": align,
                 "rotation": p["rotation"],
             }
         )
@@ -202,14 +286,21 @@ def span_to_text_element(sp: dict[str, Any]) -> dict[str, Any]:
         "width": round(max(0.1, float(x1) - float(x0)), 3),
         "height": round(max(0.1, float(y1) - float(y0)), 3),
         "fontId": sp["fontId"],
-        "fontFamily": sp.get("baseFont", ""),
+        "fontFamily": sp.get("cleanFamily") or clean_font_family(sp.get("baseFont", "")),
+        "fontName": sp.get("font", sp.get("baseFont", "")),
         "fontSize": sp["size"],
         "color": sp["colorHex"],
+        "opacity": sp.get("opacity", 1.0),
         "fontWeight": "bold" if sp.get("bold") else "normal",
+        "fontWeightValue": sp.get("weight", 700 if sp.get("bold") else 400),
         "fontStyle": "italic" if sp.get("italic") else "normal",
-        "letterSpacing": 0,
+        "letterSpacing": sp.get("letterSpacing", 0),
         "rotation": sp.get("rotation", 0),
         "flags": sp.get("flags", 0),
+        "dir": sp.get("dir", [1.0, 0.0]),
+        "origin": [round(float(v), 3) for v in sp["origin"]] if sp.get("origin") else None,
+        "ascender": sp.get("ascender"),
+        "descender": sp.get("descender"),
     }
 
 
@@ -217,6 +308,7 @@ def make_font_entry(
     doc: pymupdf.Document,
     font_name: str,
     base_font: str,
+    flags: int,
     xref: int | None,
     catalog: dict[str, dict[str, Any]],
 ) -> str:
@@ -232,10 +324,18 @@ def make_font_entry(
         except Exception:
             is_embedded = False
 
+    bold, italic, _serif, _mono = parse_style_flags(base_font or font_name, flags)
+    weight = parse_font_weight(base_font or font_name, flags)
+    family = clean_font_family(base_font or font_name)
+
     catalog[font_id] = {
         "id": font_id,
         "name": base_font or font_name,
-        "family": clean_font_family(base_font or font_name),
+        "family": family,
+        "cssFamily": f"pdf_{font_id}",
+        "weight": weight,
+        "bold": bold,
+        "italic": italic,
         "isStandard": is_standard_pdf_font(base_font or font_name),
         "isEmbedded": is_embedded,
     }
@@ -248,6 +348,7 @@ def extract_document_data(
     doc = pymupdf.open(pdf_path)
     pages_out: list[dict[str, Any]] = []
     font_catalog: dict[str, dict[str, Any]] = {}
+    font_obj_cache: dict[str, pymupdf.Font | None] = {}
 
     try:
         if doc.needs_pass:
@@ -259,7 +360,7 @@ def extract_document_data(
                 continue
             page = doc[page_idx]
             xref_map = build_page_font_xref_map(page)
-            raw_dict = page.get_text("dict")
+            raw_dict = page.get_text("rawdict")
             page_spans: list[dict[str, Any]] = []
             span_counter = 0
 
@@ -273,36 +374,72 @@ def extract_document_data(
                         rot_deg = 0.0
                     raw_line_spans = []
                     for sp in line.get("spans", []):
-                        txt = sp.get("text", "").replace("\u00a0", " ")
+                        chars = sp.get("chars", [])
+                        if chars:
+                            txt = "".join(c.get("c", "") for c in chars).replace("\u00a0", " ")
+                        else:
+                            txt = sp.get("text", "").replace("\u00a0", " ")
                         if not txt or not txt.strip():
                             continue
                         font_name = sp.get("font", "Helvetica")
                         base_font, is_subset = strip_subset_prefix(font_name)
+                        clean_fam = clean_font_family(base_font)
                         flags = int(sp.get("flags", 0))
                         bold, italic, _serif, _mono = parse_style_flags(base_font, flags)
+                        weight = parse_font_weight(base_font, flags)
                         color_int = int(sp.get("color", 0))
                         rgb = [round(c, 4) for c in pymupdf.sRGB_to_pdf(color_int)]
+                        alpha_int = int(sp.get("alpha", 255))
+                        opacity = round(max(0.0, min(1.0, alpha_int / 255.0)), 3)
                         font_xref = xref_map.get(font_name) or xref_map.get(base_font)
-                        font_id = make_font_entry(doc, font_name, base_font, font_xref, font_catalog)
+                        font_id = make_font_entry(doc, font_name, base_font, flags, font_xref, font_catalog)
+                        fsize = round(float(sp.get("size", 12.0)), 3)
+
+                        if font_id not in font_obj_cache:
+                            fobj: pymupdf.Font | None = None
+                            if font_xref:
+                                repaired = reconstruct_embedded_font(doc, font_xref, base_font)
+                                if repaired:
+                                    try:
+                                        fobj = pymupdf.Font(fontbuffer=repaired[0])
+                                    except Exception:
+                                        fobj = None
+                            if fobj is None:
+                                try:
+                                    fobj, _ = resolve_font(doc, xref_map, font_name, "", flags, prefer_embedded=False)
+                                except Exception:
+                                    fobj = None
+                            font_obj_cache[font_id] = fobj
+
+                        letter_spacing = _estimate_letter_spacing(
+                            chars, line_dir, font_obj_cache[font_id], fsize
+                        )
+
                         raw_line_spans.append(
                             {
                                 "text": txt,
                                 "font": font_name,
                                 "baseFont": base_font,
+                                "cleanFamily": clean_fam,
                                 "fontId": font_id,
                                 "isSubset": is_subset,
                                 "fontXref": font_xref,
-                                "size": round(float(sp.get("size", 12.0)), 3),
+                                "size": fsize,
                                 "colorInt": color_int,
                                 "colorHex": srgb_int_to_hex(color_int),
                                 "rgb": rgb,
+                                "opacity": opacity,
                                 "bbox": [round(float(v), 3) for v in sp["bbox"]],
                                 "origin": [round(float(v), 3) for v in sp["origin"]],
+                                "ascender": round(float(sp["ascender"]), 4) if sp.get("ascender") is not None else None,
+                                "descender": round(float(sp["descender"]), 4) if sp.get("descender") is not None else None,
                                 "dir": line_dir,
                                 "rotation": rot_deg,
                                 "flags": flags,
                                 "bold": bold,
                                 "italic": italic,
+                                "weight": weight,
+                                "letterSpacing": letter_spacing,
                             }
                         )
 
@@ -357,12 +494,19 @@ def extract_structure(
                     "width": round(max(0.1, float(x1) - float(x0)), 3),
                     "height": round(max(0.1, float(y1) - float(y0)), 3),
                     "fontId": p["fontId"],
+                    "fontFamily": p.get("cleanFamily") or clean_font_family(p.get("baseFont", "")),
+                    "fontName": p.get("font", p.get("baseFont", "")),
                     "fontSize": p["size"],
                     "color": p["colorHex"],
+                    "opacity": p.get("opacity", 1.0),
                     "fontWeight": "bold" if p.get("bold") else "normal",
+                    "fontWeightValue": p.get("weight", 700 if p.get("bold") else 400),
                     "fontStyle": "italic" if p.get("italic") else "normal",
-                    "letterSpacing": 0,
+                    "letterSpacing": p.get("letterSpacing", 0),
+                    "lineHeight": p.get("lineHeight", 1.2),
+                    "textAlign": p.get("textAlign", "left"),
                     "rotation": p.get("rotation", 0),
+                    "flags": p.get("flags", 0),
                     "lines": [span_to_text_element(ls) for ls in line_spans],
                 }
             )
@@ -455,15 +599,36 @@ def extract_single_image(pdf_path: str, asset_name: str, out_path: str) -> dict[
         doc.close()
 
 
+def extract_single_font(pdf_path: str, font_id: str, out_path: str) -> dict[str, str]:
+    doc = pymupdf.open(pdf_path)
+    try:
+        raw_bytes, ext, ctype = extract_font_bytes_for_web(doc, font_id)
+        Path(out_path).write_bytes(raw_bytes)
+        return {"contentType": ctype, "ext": ext}
+    finally:
+        doc.close()
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args:
-        print(json.dumps({"error": "Usage: extract_spans.py <pdf_path> [page_index | --mode structure | --extract-image <name> <out_path>]"}))
+        print(
+            json.dumps(
+                {
+                    "error": (
+                        "Usage: extract_spans.py <pdf_path> "
+                        "[page_index | --mode structure | --extract-image <name> <out_path> | --extract-font <font_id> <out_path>]"
+                    )
+                }
+            )
+        )
         sys.exit(1)
 
     pdf = args[0]
     if len(args) >= 4 and args[1] == "--extract-image":
         print(json.dumps(extract_single_image(pdf, args[2], args[3])))
+    elif len(args) >= 4 and args[1] == "--extract-font":
+        print(json.dumps(extract_single_font(pdf, args[2], args[3])))
     elif len(args) >= 3 and args[1] == "--mode" and args[2] == "structure":
         pg = int(args[3]) if len(args) > 3 else None
         print(json.dumps(extract_structure(pdf, pg)))

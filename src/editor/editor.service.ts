@@ -18,6 +18,7 @@ import {
   detectFontFormat,
   detectImageFormat,
   isSafeAssetFilename,
+  isSafeFontId,
   MAX_FONT_BYTES,
   MAX_IMAGE_BYTES,
   normalizeAssetRelativePath,
@@ -112,8 +113,31 @@ export class EditorService {
   }
 
   async extractStructure(fileId: string, page?: number) {
-    const pdfBuffer = await this.downloadOriginalPdf(fileId);
-    return this.engineService.extractStructure(pdfBuffer, page);
+    const safeId = sanitizeIdentifier(fileId, "fileId");
+    const pdfBuffer = await this.downloadOriginalPdf(safeId);
+    const structure = await this.engineService.extractStructure(
+      pdfBuffer,
+      page,
+    );
+    if (Array.isArray(structure?.fonts)) {
+      structure.fonts = structure.fonts.map((font: any) => ({
+        ...font,
+        url: `/editor/font/${safeId}/${font.id}`,
+      }));
+    }
+    return structure;
+  }
+
+  async getFontAsset(
+    fileId: string,
+    fontId: string,
+  ): Promise<{ buffer: Buffer; contentType: string; ext: string }> {
+    const safeId = sanitizeIdentifier(fileId, "fileId");
+    if (!isSafeFontId(fontId)) {
+      throw new BadRequestException("Invalid font identifier");
+    }
+    const pdfBuffer = await this.downloadOriginalPdf(safeId);
+    return this.engineService.extractEmbeddedFont(pdfBuffer, fontId);
   }
 
   async getAsset(

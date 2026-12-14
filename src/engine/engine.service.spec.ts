@@ -339,4 +339,168 @@ print(f"{'Signed OK' in txt}|{'Invoice' in txt}|{len(p.get_image_info())}")
     expect(checkOut[1]).toBe("False");
     expect(Number(checkOut[2])).toBe(2);
   });
+
+  it("locks baseline origin across targetBbox edits, preserves tight neighbor lines, links, opacity, rotation, paragraph leading, and repairs subset fonts for web", async () => {
+    const richTmp = path.join(os.tmpdir(), `spec_fidelity_${Date.now()}.pdf`);
+    execFileSync(pyBin, [
+      "-c",
+      `
+import os, sys, pymupdf
+doc = pymupdf.open()
+p0 = doc.new_page(width=500, height=350)
+fp = "/System/Library/Fonts/Supplemental/Arial.ttf"
+font = pymupdf.Font(fontfile=fp) if os.path.exists(fp) else pymupdf.Font("helv")
+
+tw = pymupdf.TextWriter(p0.rect)
+tw.append(pymupdf.Point(20, 40), "gpy Tight Line 1", font=font, fontsize=12)
+tw.append(pymupdf.Point(20, 50), "Tight Line 2 Intact", font=font, fontsize=12)
+tw.append(pymupdf.Point(20, 90), "Invoice #100", font=font, fontsize=12)
+tw.write_text(p0, color=(0, 0, 0))
+
+tw_op = pymupdf.TextWriter(p0.rect)
+tw_op.append(pymupdf.Point(20, 140), "Watermark", font=font, fontsize=14)
+tw_op.write_text(p0, color=(0, 0, 0), opacity=0.3)
+
+tw_rot = pymupdf.TextWriter(p0.rect)
+pt_rot = pymupdf.Point(400, 180)
+tw_rot.append(pt_rot, "VERTICAL", font=font, fontsize=12)
+tw_rot.write_text(p0, color=(0, 0, 0), morph=(pt_rot, pymupdf.Matrix(0, -1, 1, 0, 0, 0)))
+
+p0.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(20, 78, 95, 93), "uri": "https://example.com"})
+
+p1 = doc.new_page(width=400, height=300)
+tw1 = pymupdf.TextWriter(p1.rect)
+tw1.append(pymupdf.Point(50, 50), "Para line one", font=font, fontsize=12)
+tw1.append(pymupdf.Point(50, 74), "Para line two", font=font, fontsize=12)
+tw1.write_text(p1, color=(0, 0, 0))
+
+doc.subset_fonts()
+doc.save(sys.argv[1], garbage=4, deflate=True)
+`,
+      richTmp,
+    ]);
+
+    try {
+      const pdfBuf = fs.readFileSync(richTmp);
+      const structure = await engine.extractStructure(pdfBuf);
+      const els0 = structure.pages[0].textElements;
+      const para1 = structure.pages[1].paragraphElements[0];
+
+      expect(structure.fonts[0].cssFamily).toBe(`pdf_${structure.fonts[0].id}`);
+      expect(para1.lineHeight).toBeCloseTo(2.0, 1);
+      expect(para1.fontFamily).toBeTruthy();
+
+      const extractedFont = await engine.extractEmbeddedFont(
+        pdfBuf,
+        structure.fonts[0].id,
+      );
+      expect(["font/ttf", "font/otf"]).toContain(extractedFont.contentType);
+      expect(extractedFont.buffer.length).toBeGreaterThan(200);
+
+      await expect(
+        engine.extractEmbeddedFont(pdfBuf, "../bad_font"),
+      ).rejects.toThrow(BadRequestException);
+
+      const mkEdit = (el: any, page: number, newText: string, extra?: any) => ({
+        page,
+        mode: "line",
+        originalBbox: [el.left, el.top, el.left + el.width, el.top + el.height],
+        targetBbox: [
+          el.left,
+          el.top,
+          el.left + el.width + 20,
+          el.top + el.height,
+        ],
+        newText,
+        fontId: el.fontId,
+        fontName: el.fontName,
+        fontFamily: el.fontFamily,
+        fontSize: el.fontSize,
+        color: el.color,
+        opacity: el.opacity,
+        flags: el.flags ?? 0,
+        dir: el.dir ?? [1, 0],
+        rotation: el.rotation ?? 0,
+        originalOrigin: el.origin,
+        coordSystem: "top-left",
+        ...extra,
+      });
+
+      const { pdfBytes, audit } = await engine.applyEdits(pdfBuf, {
+        edits: [
+          mkEdit(els0[0], 0, "Edited Tight 1"),
+          mkEdit(els0[2], 0, "Invoice #999Z"),
+          mkEdit(els0[3], 0, "Watermark New"),
+          mkEdit(els0[4], 0, "VERTICAL NEW"),
+          mkEdit(
+            para1,
+            1,
+            "Para edited text wrapping across multiple lines without losing overflow words",
+            {
+              mode: "paragraph",
+              lineHeight: para1.lineHeight,
+              textAlign: "left",
+              originalOrigin: para1.lines[0].origin,
+              originalLines: para1.lines.map((l: any) => [
+                l.left,
+                l.top,
+                l.left + l.width,
+                l.top + l.height,
+              ]),
+            },
+          ),
+        ],
+      });
+
+      expect(audit.every((a) => a.action === "replaced")).toBe(true);
+
+      const after = await engine.extractStructure(pdfBytes);
+      const out0 = after.pages[0].textElements;
+      const tight2 = out0.find((e: any) =>
+        e.text.includes("Tight Line 2 Intact"),
+      );
+      expect(tight2).toBeDefined();
+      expect(tight2.origin[1]).toBeCloseTo(50, 1);
+
+      const inv = out0.find((e: any) => e.text.includes("Invoice #999Z"));
+      expect(inv).toBeDefined();
+      expect(inv.origin[1]).toBeCloseTo(90, 1);
+
+      const wm = out0.find((e: any) => e.text.includes("Watermark New"));
+      expect(wm).toBeDefined();
+      expect(wm.opacity).toBeCloseTo(0.3, 1);
+
+      const rot = out0.find((e: any) => e.text.includes("VERTICAL NEW"));
+      expect(rot).toBeDefined();
+      expect(rot.rotation).toBeCloseTo(90, 1);
+      expect(rot.origin[0]).toBeCloseTo(400, 1);
+      expect(rot.origin[1]).toBeCloseTo(180, 1);
+
+      const out1Text = after.pages[1].textElements
+        .map((e: any) => e.text)
+        .join(" ");
+      expect(out1Text).toContain("overflow words");
+      expect(after.pages[1].textElements[0].left).toBeCloseTo(50, 1);
+      expect(
+        after.pages[1].textElements[1].origin[1] -
+          after.pages[1].textElements[0].origin[1],
+      ).toBeCloseTo(24, 1);
+
+      const linkCount = Number(
+        execFileSync(
+          pyBin,
+          [
+            "-c",
+            "import pymupdf, sys; d=pymupdf.open(stream=sys.stdin.buffer.read(), filetype='pdf'); print(len(d[0].get_links()))",
+          ],
+          { input: pdfBytes },
+        )
+          .toString()
+          .trim(),
+      );
+      expect(linkCount).toBe(1);
+    } finally {
+      if (fs.existsSync(richTmp)) fs.unlinkSync(richTmp);
+    }
+  });
 });

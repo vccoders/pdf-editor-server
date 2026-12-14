@@ -12,6 +12,7 @@ const ASSET_IMAGE_KEY_RE =
 const FONT_ASSET_KEY_RE =
   /^fonts\/([a-zA-Z0-9_-]{1,64})\/[a-zA-Z0-9_-]{1,64}\.(ttf|otf)$/;
 const SAFE_ASSET_FILENAME_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
+const SAFE_FONT_ID_RE = /^(?:xref_\d+|font_[a-z0-9_]{1,64})$/;
 const DATA_URL_RE = /^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/;
 
 export function sanitizeIdentifier(
@@ -173,4 +174,8 @@ export function normalizeAssetRelativePath(raw: string): string {
 
 export function isSafeAssetFilename(filename: string): boolean {
   return SAFE_ASSET_FILENAME_RE.test(filename) && !filename.includes("..");
+}
+
+export function isSafeFontId(fontId: string): boolean {
+  return SAFE_FONT_ID_RE.test(fontId);
 }

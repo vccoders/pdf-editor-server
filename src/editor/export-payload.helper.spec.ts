@@ -77,7 +77,9 @@ describe("export-payload.helper", () => {
 
         // Verify extractStructure was called once
         expect(mockEngineService.extractStructure).toHaveBeenCalledTimes(1);
-        expect(mockEngineService.extractStructure).toHaveBeenCalledWith(pdfBuffer);
+        expect(mockEngineService.extractStructure).toHaveBeenCalledWith(
+          pdfBuffer,
+        );
 
         // Verify the edit carries original properties
         expect(result.edits).toHaveLength(1);
@@ -258,6 +260,90 @@ describe("export-payload.helper", () => {
         expect(result.edits[0]).toMatchObject({
           mode: "image-delete",
         });
+      });
+
+      it("should recover origin, opacity, lineHeight, textAlign, and lines for paragraph edits", async () => {
+        const pdfBuffer = Buffer.from("%PDF-1.4\n%%EOF");
+        const mockEngineService = {
+          extractEmbeddedImage: jest.fn(),
+          extractStructure: jest.fn().mockResolvedValue({
+            pages: [
+              {
+                pageNumber: 1,
+                textElements: [],
+                paragraphElements: [
+                  {
+                    id: "p-0-1",
+                    fontId: "xref_8",
+                    fontFamily: "Calibri",
+                    fontName: "Calibri-Bold",
+                    fontSize: 11,
+                    color: "#223344",
+                    opacity: 0.65,
+                    fontWeight: "bold",
+                    fontWeightValue: 700,
+                    fontStyle: "normal",
+                    letterSpacing: 0.2,
+                    lineHeight: 1.5,
+                    textAlign: "center",
+                    lines: [
+                      {
+                        left: 40,
+                        top: 60,
+                        width: 120,
+                        height: 14,
+                        origin: [40, 70],
+                      },
+                      {
+                        left: 45,
+                        top: 76.5,
+                        width: 110,
+                        height: 14,
+                        origin: [45, 86.5],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+
+        const result = await buildDirectExportPayload({
+          fileId: "test-file-id",
+          pdfBuffer,
+          modifications: [
+            {
+              page: 0,
+              mode: "paragraph",
+              originalId: "p-0-1",
+              newText: "Updated paragraph",
+              originalLeft: 40,
+              originalTop: 60,
+              originalWidth: 120,
+              originalHeight: 30.5,
+              left: 40,
+              top: 60,
+              width: 120,
+              height: 30.5,
+            },
+          ],
+          s3: {} as any,
+          bucket: "test-bucket",
+          engineService: mockEngineService as any,
+        });
+
+        expect(result.edits[0]).toMatchObject({
+          mode: "paragraph",
+          fontId: "xref_8",
+          fontName: "Calibri-Bold",
+          opacity: 0.65,
+          lineHeight: 1.5,
+          textAlign: "center",
+          letterSpacing: 0.2,
+          originalOrigin: [40, 70],
+        });
+        expect(result.edits[0].originalLines).toHaveLength(2);
       });
     });
   });
